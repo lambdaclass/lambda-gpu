@@ -118,8 +118,8 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
     let w' := { w with pc := nextPc, atBar := true }
     let warps1 := st.warps.set! wid w'
     -- Release barrier if all non-halted warps reached S_BAR
-    let allAtBar := warps1.all fun wr => wr.halted || wr.atBar
-    let warps2 := if allAtBar then warps1.map (fun wr => { wr with atBar := false }) else warps1
+    let allAtBar := warps1.toList.all fun wr => wr.halted || wr.atBar
+    let warps2 := if allAtBar then (warps1.toList.map (fun wr => { wr with atBar := false })).toArray else warps1
     { st with warps := warps2, cycles := st.cycles + 1 }
   else if op == Op.S_MOVI then
     let w' := writeSgpr { w with pc := nextPc } dstIdx ins.imm32
@@ -284,8 +284,8 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
     else
       let tileA := qaArr[0]!
       let tileB := qbArr[0]!
-      let tqs1 := st.tqueues.set! qA (qaArr.extract 1 qaArr.size)
-      let tqs2 := tqs1.set! qB (qbArr.extract 1 qbArr.size)
+      let tqs1 := st.tqueues.set! qA (qaArr.toList.drop 1).toArray
+      let tqs2 := tqs1.set! qB (qbArr.toList.drop 1).toArray
       let tIdx := dstIdx % 4
       let d := st.cfg.tileDim
       let accTile := st.tmem.getD tIdx (Array.replicate (d * d) 0#32)
@@ -308,8 +308,8 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
     else
       let tileA := qaArr[0]!
       let tileB := qbArr[0]!
-      let tqs1 := st.tqueues.set! qA (qaArr.extract 1 qaArr.size)
-      let tqs2 := tqs1.set! qB (qbArr.extract 1 qbArr.size)
+      let tqs1 := st.tqueues.set! qA (qaArr.toList.drop 1).toArray
+      let tqs2 := tqs1.set! qB (qbArr.toList.drop 1).toArray
       let tIdx := dstIdx % 4
       let d := st.cfg.tileDim
       let accTile := st.tmem.getD tIdx (Array.replicate (d * d) 0#32)
@@ -322,6 +322,32 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
           LambdaGPU.HDL.BF16.bf16MacSpec a16 b16 sum16
         ) (BitVec.extractLsb' 0 16 (accTile.getD idx 0#32))
         BitVec.zeroExtend 32 res16
+      let w' := { w with pc := nextPc }
+      { st with warps := st.warps.set! wid w', tqueues := tqs2, tmem := st.tmem.set! tIdx newTile, cycles := st.cycles + 1 }
+  -- W_MMA_BF16_F32 (mixed-precision BF16 × BF16 + FP32 -> FP32 accumulate into full 32-bit TMEM[dst])
+  else if op == Op.W_MMA_BF16_F32 then
+    let qA := ins.src0.toNat % st.cfg.numTileQueues
+    let qB := ins.src1.toNat % st.cfg.numTileQueues
+    let qaArr := st.tqueues.getD qA #[]
+    let qbArr := st.tqueues.getD qB #[]
+    if qaArr.isEmpty || qbArr.isEmpty then
+      { st with cycles := st.cycles + 1 }
+    else
+      let tileA := qaArr[0]!
+      let tileB := qbArr[0]!
+      let tqs1 := st.tqueues.set! qA (qaArr.toList.drop 1).toArray
+      let tqs2 := tqs1.set! qB (qbArr.toList.drop 1).toArray
+      let tIdx := dstIdx % 4
+      let d := st.cfg.tileDim
+      let accTile := st.tmem.getD tIdx (Array.replicate (d * d) 0#32)
+      let newTile := Array.ofFn (n := d * d) fun ⟨idx, _⟩ =>
+        let r := idx / d
+        let c := idx % d
+        (List.range d).foldl (fun sum32 k =>
+          let a16 := BitVec.extractLsb' 0 16 (tileA.getD (r * d + k) 0#32)
+          let b16 := BitVec.extractLsb' 0 16 (tileB.getD (k * d + c) 0#32)
+          LambdaGPU.HDL.BF16.bf16F32MacSpec a16 b16 sum32
+        ) (accTile.getD idx 0#32)
       let w' := { w with pc := nextPc }
       { st with warps := st.warps.set! wid w', tqueues := tqs2, tmem := st.tmem.set! tIdx newTile, cycles := st.cycles + 1 }
   -- T_MOV (drain row `imm16` of TMEM[src0] into VGPR[dst] across lanes)
@@ -346,7 +372,7 @@ def runCore (st : CoreState) (maxCycles : Nat := 10000) : CoreState :=
     match fuel with
     | 0 => cur
     | n + 1 =>
-      if cur.warps.all (·.halted) then cur
+      if cur.warps.toList.all (·.halted) then cur
       else
         let nW := cur.warps.size
         -- Pick next ready warp starting from `rr`

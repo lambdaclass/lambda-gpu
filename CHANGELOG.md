@@ -2,6 +2,34 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.3.0] — 2026-11-27 (6-Stage `PipedTileCore`, 3-Stage Mixed-Precision `BF16 × BF16 → FP32` Tensor Core, 53.67 MHz Post-Route ECP5, CIRCT `arcilator` & 45 Zero-`sorry` Proofs)
+
+### Added
+- **6-Stage Pipelined `PipedTileCore` (`IF → ID/RF → OP [Resolve] → EX0 [Mul] → EX1 [Zero-Mul ALU+SMEM+Engines] → WB`)** ([PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean), [ALU.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/ALU.lean), [ALUProofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/ALUProofs.lean)):
+  - Guided directly by `nextpnr-ecp5`'s v2.2 post-route critical path (`DP16KD BRAM + resolveOpnd → MULT18X18D → VALU`), split Execute into three dedicated stages: `OP` (operand resolve only), `EX0` (`s2r_* → MULT18X18D → s25_*`, pure FF-to-FF multipliers + `dp4aDotExpr`), and `EX1` (zero-multiplier `saluFromMulExpr` / `valuFromMulExpr`, proved bit-exact against `saluSpec`/`valuSpec` in `ALUProofs.lean`!).
+  - Cut real post-route ECP5-85F logic delay by **1.53× (`10.36 ns` → `6.76 ns`)**, boosting real post-route `Fmax` from **`44.96 MHz` → `53.67 MHz` (+19.4%)** even while adding a full 23-bit mantissa IEEE-754 FP32 Tensor Core!
+- **3-Stage Mixed-Precision `BF16 × BF16 → FP32` Tensor Core (`W_MMA_BF16_F32`, `0x67`) at ZERO Extra DSPs** ([ISA.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Spec/ISA.lean), [BF16.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/BF16.lean), [BF16Proofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/BF16Proofs.lean), [V2Kernels.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Kernels/V2Kernels.lean)):
+  - Proved **`bf16MulToFp32_hi16_eq_bf16Mul`** (`bv_decide` across all $2^{32}$ inputs): the top 16 bits `[31:16]` of lossless widening `bf16MulToFp32Spec` are **bit-for-bit identical** to `bf16MulSpec`, letting ONE shared 4-wide multiplier array power BOTH `W_MMA_BF16` and `W_MMA_BF16_F32` at **0 extra DSPs** (still **48 `DSP48E1`** / **48 `MULT18X18D`**)!
+  - Exploited the 4-cycle row distance (`K`-outer / `Row`-inner) to pipeline the Matrix Engine into **3 stages with ZERO RAW hazards**: `M0` (`bf16MulToFp32Wire`) → `M1` (`fp32AddStage1Wire`: magnitude compare + alignment shift + 25b add/sub) → `M2` (`fp32AddStage2Wire`: balanced log-depth 24-bit `clz24Expr` + normalize shift + pack → `tmem0`).
+  - Added native **`bf16_f32_gemm_4x4`** mixed-precision GEMM kernel + live Z3 CEC proofs **`CEC_BF16MulToFp32_wire_vs_spec.smt2`** (all $2^{32}$ inputs → **`unsat`**) and **`CEC_FP32Add_wire_vs_spec.smt2`** (proving the 2-stage `fp32AddStage1Wire → fp32AddStage2Wire` split ≡ `fp32AddSpec` across all $2^{64}$ inputs → **`unsat`**!).
+- **Small-Step Operational Semantics Hoare Lemmas (`CompilerProofs.lean`)** ([CompilerProofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/CompilerProofs.lean)):
+  - Added 7 zero-`sorry` operational semantics lemmas on `Golden.stepWarp` (`stepWarp_s_movi`, `stepWarp_t_clear`, `stepWarp_dma_push`, `stepWarp_w_mma_i8`, `stepWarp_w_mma_bf16`, `stepWarp_w_mma_bf16_f32`, `stepWarp_s_end`) built on `decodeRaw_encodeRaw` and `mkMovi_imm32` — bringing total audited GPU theorems from **33 → 45**!
+- **CIRCT `arcilator` LLVM IR Compilation (`make arcilator`)** ([Makefile](file:///home/unbalancedparen/projects/lambda-gpu/Makefile)):
+  - Compiles both `PipedTileCore` (`7,935` lines LLVM IR) and the full 4-core `LambdaMesh2x2SoC` (`25,362` lines LLVM IR) cleanly through `firtool --ir-hw → arcilator --emit-llvm`.
+
+### Verified (100% Bit-for-Bit Pass)
+- **Single-Core `PipedTileCore` (`firtool` SV + Direct SV)**: **72/72 runs PASS** (18 kernels × `{1c, 50c DRAM}` × 2 SV flows), including **`bf16_f32_gemm_4x4`** (`118 cyc` @ 1c / `166 cyc` @ 50c DRAM, `64` mixed-precision MACs), **16.22× GEMM ablation**, **3.09× SIMT latency hiding**, **1.57× warp-specialized overlap**.
+- **Hierarchical 2×2 Mesh (`LambdaMesh2x2`) & Full 4-Core GPU SoC (`LambdaMesh2x2SoC`)**: PASS at BOTH 1c (`254` SoC wall cyc) AND 50c DRAM (`309` SoC wall cyc) under live AXI4/AXI4-Lite backpressure, `256` MMA MACs, **0 DRAM bytes spilled (`CoreWr=[0,0,4,4]`)**, **0/55 live `HAssert` violations**; **10/10 AXI4 core runs PASS**.
+- **Live Z3 CEC Soundness Suite (`make cec`)**: **5/5 positive CEC proofs `unsat`** + **1/1 non-vacuity mutant `sat`**.
+- **Formal Audits**: **45 zero-`sorry` Lean 4 theorems** (`Audit.lean`) + **5/5 injected GPU bugs rejected** (`bug_injection_test.sh`).
+- **Real Post-Route FPGA Timing (`nextpnr-ecp5` on Lattice ECP5-85F-8, 40nm)**:
+  - **`Fmax = 53.67 MHz`** (**`6.76 ns` logic** + `11.87 ns` routing = `18.63 ns`, **+19.4% faster** than v2.2's `44.96 MHz` with **35% less logic delay**!), **`48/156` `MULT18X18D` (`30%`, ZERO extra DSPs!)**, **`20/208` `DP16KD` (`9%`)**, **`18,979/83,640` LUT4s (`22%`)**, **`6,355/83,640` FFs (`7%`)**.
+- **Yosys Xilinx 7-Series PPA & `ABC9` Timing (`PipedTileCore`)**:
+  - **10,346 LCs**, **48 `DSP48E1`** (`2.33×` fewer than Sparkle v1, **0 extra DSPs** for FP32 Tensor Core!), **15 BRAMs**, **128 `RAM64X1S`**, **5,474 FFs / 0 latches**.
+  - `ABC9` mapped LUT depth **`lev = 16` (avg `1.65`)** (down from `27` / avg `3.33` in Sparkle v1 — **`1.69×` peak / `2.02×` avg shallower!**), AIG depth **`44` (avg `2.81`)** vs. **`107` (avg `11.15`)** (**`3.97×` shallower avg!**), `levB = 24` (vs. `35` in Sparkle v1).
+
+---
+
 ## [2.2.0] — 2026-11-27 (Full 4-Core AXI4+AXI4-Lite SoC, Z3 CEC BF16 Proof Closure, Native BF16 Fused Attention & Real ECP5 Post-Route Timing)
 
 ### Added

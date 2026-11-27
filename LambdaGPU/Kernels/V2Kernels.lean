@@ -41,6 +41,24 @@ def bf16Gemm4x4Kernel (baseA baseB baseC : Nat) : Array InstrWord := #[
   s_end
 ]
 
+/-- **Mixed-Precision `BF16 × BF16 → FP32` 4×4 Tensor Core GEMM (`W_MMA_BF16_F32`)**:
+    H100 / TPU-style lossless BF16 widening multiply + full 23-bit mantissa IEEE-754 FP32
+    accumulation directly in `TMEM[0]`, sharing the 4-wide BF16 multiplier array at zero extra DSPs! -/
+def bf16F32Gemm4x4Kernel (baseA baseB baseC : Nat) : Array InstrWord := #[
+  s_movi 8  (BitVec.ofNat 32 baseA),
+  s_movi 9  (BitVec.ofNat 32 baseB),
+  s_movi 10 (BitVec.ofNat 32 baseC),
+  t_clear 0,
+  dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+  dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+  w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  t_mov 1 0 0 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 12,
+  s_end
+]
+
 /-- Latency-Hiding Multi-Warp Vector Benchmark (`out[i] = (A[i] * 3 + B[i]) + 1`):
     Each warp `w` processes `itersPerWarp` chunks of 4 words (`total = nWarps * itersPerWarp * 4`).
     Run with `warp_enable_mask = 0x1` (1 warp, `iters=4`) vs `warp_enable_mask = 0xF` (4 warps, `iters=1`)

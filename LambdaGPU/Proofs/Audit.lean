@@ -23,11 +23,13 @@ open LambdaGPU.Compiler
 -- LambdaHDL ALU & Optimizer Equivalence (Zero Sparkle!)
 #print axioms dp4aExpr_eval_eq_spec
 #print axioms saluExpr_eval_eq_spec
+#print axioms saluFromMulExpr_eval_eq_spec
 #print axioms valuExpr_eval_eq_spec
+#print axioms valuFromMulExpr_eval_eq_spec
 #print axioms valuExpr_opt_eq_spec
 #print axioms activeMaskExpr_eval_eq_spec
 
--- LambdaHDL BFloat16 Equivalence & Algebraic Laws
+-- LambdaHDL BFloat16 & Mixed-Precision BF16->FP32 Equivalence & Algebraic Laws
 #print axioms fp32_bf16_roundtrip
 #print axioms bf16_exact_mac_vectors
 #print axioms bf16MulSpec_zero_left
@@ -35,6 +37,9 @@ open LambdaGPU.Compiler
 #print axioms bf16MulExpr_eval_eq_spec
 #print axioms bf16AddExpr_eval_eq_spec
 #print axioms bf16MacExpr_opt_eq_spec
+#print axioms bf16MulToFp32_hi16_eq_bf16Mul
+#print axioms bf16MulToFp32Expr_eval_eq_spec
+#print axioms fp32AddExpr_eval_eq_spec
 
 -- Warp Scheduler, TQUEUE & SASS Barrier Invariants
 #print axioms rrSelect4_work_conserving
@@ -52,7 +57,14 @@ open LambdaGPU.Compiler
 #print axioms xyNextHop_reaches_in_2_hops
 #print axioms xyNextHop_no_y_to_x_turn
 
--- Verified TileDSL Compiler Barrier Safety
+-- Verified TileDSL Compiler Barrier Safety & Golden Small-Step Operational Semantics
 #print axioms compileGemm4x4_barrier_safe
 #print axioms compileWarpSpecGemm_barrier_safe
 #print axioms compileFusedAttention_barrier_safe
+#print axioms stepWarp_s_movi
+#print axioms stepWarp_t_clear
+#print axioms stepWarp_dma_push
+#print axioms stepWarp_w_mma_i8
+#print axioms stepWarp_w_mma_bf16
+#print axioms stepWarp_w_mma_bf16_f32
+#print axioms stepWarp_s_end

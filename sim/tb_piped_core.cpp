@@ -155,7 +155,7 @@ static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
 
 static int run_suite(int dram_latency) {
   std::printf("\n==========================================================================================\n");
-  std::printf("  λ-GPU v2 PipedTileCore (4-Stage + SyncBRAM + 128b DRAM) | DRAM_LATENCY = %2d cycles\n", dram_latency);
+  std::printf("  λ-GPU v2.3 PipedTileCore (6-Stage + 3-Stage MMA + SyncBRAM) | DRAM_LATENCY = %2d cycles\n", dram_latency);
   std::printf("==========================================================================================\n");
   std::printf("%-28s | %6s | %6s | %6s | %5s | %6s | %6s | %s\n",
               "Kernel", "Cycles", "Ret", "MMA", "DMA", "Stalls", "Rd/Wr", "Status");
@@ -193,7 +193,8 @@ int main(int argc, char** argv) {
   fails += run_suite(1);
   fails += run_suite(50);
   if (fails == 0) {
-    std::printf("\n=== ALL 32/32 PIPED TILE CORE RUNS (16 KERNELS x {1-CYC, 50-CYC DRAM}) PASSED BIT-FOR-BIT! ===\n");
+    std::printf("\n=== ALL %d/%d PIPED TILE CORE RUNS (%d KERNELS x {1-CYC, 50-CYC DRAM}) PASSED BIT-FOR-BIT! ===\n",
+                kNumV2Tests * 2, kNumV2Tests * 2, kNumV2Tests);
   }
   return fails ? 1 : 0;
 }

@@ -40,6 +40,25 @@ theorem valuExpr_opt_eq_spec (env : HEnv)
     ((valuExpr opcode a b c).opt).eval env = valuSpec (opcode.eval env) (a.eval env) (b.eval env) (c.eval env) := by
   rw [LambdaHDL.Proofs.eval_opt, valuExpr_eval_eq_spec]
 
+/-- **5-Stage Pipelined `EX0 → EX1` Scalar ALU Soundness**:
+    Evaluating `saluFromMulExpr` with Stage-EX0's registered `a * b` equals `saluSpec`! -/
+theorem saluFromMulExpr_eval_eq_spec (env : HEnv)
+    (opcode : HExpr (.bv 8)) (a b : HExpr (.bv 32)) :
+    (saluFromMulExpr opcode a b (a * b)).eval env = saluSpec (opcode.eval env) (a.eval env) (b.eval env) := rfl
+
+/-- **5-Stage Pipelined `EX0 → EX1` Vector ALU Soundness**:
+    Evaluating `valuFromMulExpr` with Stage-EX0's registered `a * b` and `dp4aDotExpr a b`
+    produces bit-for-bit identical results to `valuSpec` across ALL opcodes and 32-bit inputs! -/
+theorem valuFromMulExpr_eval_eq_spec (env : HEnv)
+    (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) :
+    (valuFromMulExpr opcode a b c (a * b) (dp4aDotExpr a b)).eval env =
+      valuSpec (opcode.eval env) (a.eval env) (b.eval env) (c.eval env) := by
+  simp only [valuFromMulExpr, valuSpec, dp4aDotExpr, dp4aSpec, HExpr.priorityMux, List.foldr, HExpr.eval]
+  have hdp : ∀ (acc p0 p1 p2 p3 : BitVec 32), acc + (p0 + p1 + p2 + p3) = acc + p0 + p1 + p2 + p3 := by
+    intro acc p0 p1 p2 p3; simp only [BitVec.add_assoc]
+  rw [hdp]
+  rfl
+
 private theorem activeMask_bv (e q1 q2 q3 : BitVec 4) (pr : BitVec 3) :
     BitVec.zeroExtend 32
       (if pr == Pred.exec then e

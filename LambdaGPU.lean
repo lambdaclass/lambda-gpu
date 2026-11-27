@@ -17,3 +17,4 @@ import LambdaGPU.Compiler.TileDSL
 import LambdaGPU.Kernels.Basic
 import LambdaGPU.Kernels.Phase2
 import LambdaGPU.Kernels.V2Kernels
+import LambdaGPU.Proofs.CompilerProofs

@@ -145,6 +145,10 @@ def w_mma_bf16 (tReg : Nat) (qA qB : Nat) (waitMask := 0#4) (bar : BitVec 2 := 1
   { waitMask, depBar := bar, pred := Pred.uniform, opcode := Op.W_MMA_BF16,
     dst := BitVec.ofNat 7 tReg, src0 := BitVec.ofNat 8 qA, src1 := BitVec.ofNat 8 qB }
 
+def w_mma_bf16_f32 (tReg : Nat) (qA qB : Nat) (waitMask := 0#4) (bar : BitVec 2 := 1#2) : InstrWord :=
+  { waitMask, depBar := bar, pred := Pred.uniform, opcode := Op.W_MMA_BF16_F32,
+    dst := BitVec.ofNat 7 tReg, src0 := BitVec.ofNat 8 qA, src1 := BitVec.ofNat 8 qB }
+
 def t_mov (vDst : Nat) (tReg : Nat) (row : Nat) (waitMask := 0#4) : InstrWord :=
   { waitMask, pred := Pred.exec, opcode := Op.T_MOV,
     dst := BitVec.ofNat 7 vDst, src0 := BitVec.ofNat 8 tReg, imm16 := BitVec.ofNat 16 row }
@@ -155,8 +159,8 @@ def tile_send (dstCore dstQ tReg : Nat) (waitMask := 0x2#4) : InstrWord :=
   { waitMask, pred := Pred.uniform, opcode := Op.TILE_SEND,
     dst := BitVec.ofNat 7 dstQ, src0 := BitVec.ofNat 8 tReg, imm16 := BitVec.ofNat 16 dstCore }
 
-/-- Assemble a list of `InstrWord`s into an array of 64-bit machine words. -/
+/-- Assemble an array of `InstrWord`s into an array of 64-bit machine words (kernel-reducible!). -/
 def assemble (prog : Array InstrWord) : Array (BitVec 64) :=
-  prog.map encodeRaw
+  (prog.toList.map encodeRaw).toArray
 
 end LambdaGPU.Asm

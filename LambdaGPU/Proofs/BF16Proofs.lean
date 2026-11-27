@@ -58,4 +58,32 @@ theorem bf16MacExpr_opt_eq_spec (env : HEnv) (a b acc : HExpr (.bv 16)) :
   rw [LambdaHDL.Proofs.eval_opt, bf16MacExpr, bf16MacSpec,
       bf16AddExpr_eval_eq_spec, bf16MulExpr_eval_eq_spec]
 
+/-- **Hardware-Sharing Theorem**: The top 16 bits `[31:16]` of `bf16MulToFp32Spec` are
+    BIT-FOR-BIT IDENTICAL to `bf16MulSpec` across ALL $2^{32}$ `(a, b)` pairs!
+    Allows ONE shared multiplier array in `PipedTileCore` to power BOTH `W_MMA_BF16` and
+    `W_MMA_BF16_F32` at ZERO extra DSP cost! -/
+theorem bf16MulToFp32_hi16_eq_bf16Mul (a b : BitVec 16) :
+    BitVec.extractLsb' 16 16 (bf16MulToFp32Spec a b) = bf16MulSpec a b := by
+  unfold bf16MulToFp32Spec bf16MulSpec
+  bv_decide
+
+theorem bf16MulToFp32Expr_eval_eq_spec (env : HEnv) (a b : HExpr (.bv 16)) :
+    (bf16MulToFp32Expr a b).eval env = bf16MulToFp32Spec (a.eval env) (b.eval env) := rfl
+
+theorem clz4Expr_eval_eq_spec (env : HEnv) (n : HExpr (.bv 4)) (base : BitVec 8) :
+    (clz4Expr n base).eval env = clz4Spec (n.eval env) base := rfl
+
+theorem clz24Expr_eval_eq_spec (env : HEnv) (sub : HExpr (.bv 25)) :
+    (clz24Expr sub).eval env = clz24Spec (sub.eval env) := rfl
+
+private theorem eval_bNot (env : HEnv) (x : HExpr .bit) : (~~~x).eval env = !(x.eval env) := rfl
+private theorem eval_bAnd (env : HEnv) (x y : HExpr .bit) : (x &&& y).eval env = (x.eval env && y.eval env) := rfl
+private theorem eval_bOr  (env : HEnv) (x y : HExpr .bit) : (x ||| y).eval env = (x.eval env || y.eval env) := rfl
+private theorem eval_bvSub (env : HEnv) (x y : HExpr (.bv w)) : (x - y).eval env = x.eval env - y.eval env := rfl
+
+theorem fp32AddExpr_eval_eq_spec (env : HEnv) (a b : HExpr (.bv 32)) :
+    (fp32AddExpr a b).eval env = fp32AddSpec (a.eval env) (b.eval env) := by
+  unfold fp32AddExpr fp32AddSpec
+  simp only [HExpr.eval, clz24Expr_eval_eq_spec, eval_bNot, eval_bAnd, eval_bOr, eval_bvSub]
+
 end LambdaGPU.Proofs

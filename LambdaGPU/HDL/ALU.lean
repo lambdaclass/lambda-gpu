@@ -58,6 +58,71 @@ def valuExpr (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) : HExpr (.bv 32) 
       HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32)
   ] (.litBV (0#32))
 
+/-- Packed 4×INT8 signed dot-product (`∑ a_byte[k] * b_byte[k]`, without `acc`) for Stage EX0. -/
+def dp4aDotExpr (a b : HExpr (.bv 32)) : HExpr (.bv 32) :=
+  let a0 := HExpr.bvSext (HExpr.bvSlice a 0 8) 32
+  let a1 := HExpr.bvSext (HExpr.bvSlice a 8 8) 32
+  let a2 := HExpr.bvSext (HExpr.bvSlice a 16 8) 32
+  let a3 := HExpr.bvSext (HExpr.bvSlice a 24 8) 32
+  let b0 := HExpr.bvSext (HExpr.bvSlice b 0 8) 32
+  let b1 := HExpr.bvSext (HExpr.bvSlice b 8 8) 32
+  let b2 := HExpr.bvSext (HExpr.bvSlice b 16 8) 32
+  let b3 := HExpr.bvSext (HExpr.bvSlice b 24 8) 32
+  a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+
+/-- **5-Stage Pipelined EX1 Vector Lane ALU (ZERO Multipliers!)**:
+    Accepts pre-computed registered products `mulAB` (`a * b`) and `dpDot` (`dp4aDot a b`)
+    from Stage EX0, cutting the `vgpr → MULT18X18D → valuMux` critical path cleanly in half!
+    Proved bit-exact against `valuSpec` in `ALUProofs.valuFromMulExpr_eval_eq_spec`! -/
+def valuFromMulExpr (opcode : HExpr (.bv 8)) (a b c mulAB dpDot : HExpr (.bv 32)) : HExpr (.bv 32) :=
+  let shamt := HExpr.bvSlice b 0 5
+  let isSlt := HExpr.bvSlt a b
+  let cNZ   := ~~~(c === .litBV (0#32))
+  HExpr.priorityMux [
+    (opcode === .litBV Op.V_ADD,  a + b),
+    (opcode === .litBV Op.V_SUB,  a - b),
+    (opcode === .litBV Op.V_MUL,  mulAB),
+    (opcode === .litBV Op.V_MAC,  mulAB + c),
+    (opcode === .litBV Op.V_DP4A, c + dpDot),
+    (opcode === .litBV Op.V_AND,  a &&& b),
+    (opcode === .litBV Op.V_OR,   a ||| b),
+    (opcode === .litBV Op.V_XOR,  a ^^^ b),
+    (opcode === .litBV Op.V_SHL,  a <<< shamt),
+    (opcode === .litBV Op.V_SHR,  a >>> shamt),
+    (opcode === .litBV Op.V_SRA,  HExpr.bvAshr a shamt),
+    (opcode === .litBV Op.V_MIN,  .mux isSlt a b),
+    (opcode === .litBV Op.V_MAX,  .mux isSlt b a),
+    (opcode === .litBV Op.V_MOV,  a),
+    (opcode === .litBV Op.V_SEL,  .mux cNZ a b),
+    (opcode === .litBV Op.V_BF16_RELU,
+      .mux (HExpr.bvSlice a 15 1 === .litBV 1#1) (.litBV 0#32) (HExpr.bvZext (HExpr.bvSlice a 0 16) 32)),
+    (opcode === .litBV Op.V_BF16_MAX,
+      let sA := HExpr.bvSlice a 15 1 === .litBV 1#1
+      let sB := HExpr.bvSlice b 15 1 === .litBV 1#1
+      let mA := HExpr.bvSlice a 0 15
+      let mB := HExpr.bvSlice b 0 15
+      let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
+      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32)
+  ] (.litBV (0#32))
+
+/-- **5-Stage Pipelined EX1 Scalar ALU (ZERO Multipliers!)**:
+    Accepts pre-computed registered product `mulAB` (`a * b`) from Stage EX0. -/
+def saluFromMulExpr (opcode : HExpr (.bv 8)) (a b mulAB : HExpr (.bv 32)) : HExpr (.bv 32) :=
+  let shamt := HExpr.bvSlice b 0 5
+  HExpr.priorityMux [
+    (opcode === .litBV Op.S_ADD,    a + b),
+    (opcode === .litBV Op.S_SUB,    a - b),
+    (opcode === .litBV Op.S_MUL,    mulAB),
+    (opcode === .litBV Op.S_AND,    a &&& b),
+    (opcode === .litBV Op.S_OR,     a ||| b),
+    (opcode === .litBV Op.S_XOR,    a ^^^ b),
+    (opcode === .litBV Op.S_SHL,    a <<< shamt),
+    (opcode === .litBV Op.S_SHR,    a >>> shamt),
+    (opcode === .litBV Op.S_MOV,    a),
+    (opcode === .litBV Op.S_CMP_EQ, .mux (a === b) (.litBV (1#32)) (.litBV (0#32))),
+    (opcode === .litBV Op.S_CMP_LT, .mux (HExpr.bvSlt a b) (.litBV (1#32)) (.litBV (0#32)))
+  ] (.litBV (0#32))
+
 /-- Synthesizable 32-bit Scalar ALU (`Op.S_ADD .. Op.S_CMP_LT`). -/
 def saluExpr (opcode : HExpr (.bv 8)) (a b : HExpr (.bv 32)) : HExpr (.bv 32) :=
   let shamt := HExpr.bvSlice b 0 5

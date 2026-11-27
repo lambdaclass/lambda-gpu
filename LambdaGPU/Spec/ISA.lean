@@ -189,6 +189,7 @@ namespace Op
   def T_CLEAR        : BitVec 8 := 0x64#8
   def T_MOV          : BitVec 8 := 0x65#8
   def TILE_SEND      : BitVec 8 := 0x66#8
+  def W_MMA_BF16_F32 : BitVec 8 := 0x67#8
 end Op
 
 /-- Packed 4×INT8 signed dot-product accumulate (`DP4A`).

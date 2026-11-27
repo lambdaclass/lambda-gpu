@@ -1,6 +1,6 @@
-.PHONY: all proofs gen firtool verilator verilator-direct cec audit bug-inject yosys pnr clean
+.PHONY: all proofs gen firtool verilator verilator-direct cec arcilator audit bug-inject yosys pnr clean
 
-all: proofs gen firtool verilator cec audit bug-inject
+all: proofs gen firtool verilator cec arcilator audit bug-inject
 
 proofs:
 	lake build LambdaGPU
@@ -10,10 +10,10 @@ gen:
 	lake exe lambda-gpu-gen
 
 firtool: gen
-	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaGPUCoreAXI4.fir -o gen/LambdaGPUCoreAXI4_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaMesh2x2SoC.fir -o gen/LambdaMesh2x2SoC_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaGPUCoreAXI4.fir -o gen/LambdaGPUCoreAXI4_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaMesh2x2SoC.fir -o gen/LambdaMesh2x2SoC_firtool.sv
 	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2SoC_firtool.sv ==="
 	@grep -nE "^module |PipedTileCore u_core|SplitToAXI4Bridge u_axi|AXI4Mux4 u_mux4|AXI4LiteCSR u_csr" gen/LambdaMesh2x2SoC_firtool.sv
 
@@ -28,8 +28,8 @@ verilator: firtool
 	./sim/obj_v2_soc/VLambdaMesh2x2SoC
 
 cec: gen
-	@echo "=== Live Z3 CEC: Closing BF16 Wire-DAG <-> Spec Equivalence Gap (ALL 2^32 Inputs!) ==="
-	@set -e; for f in CEC_BF16Mul_wire_vs_spec CEC_BF16Add_wire_vs_spec CEC_VALU_opt; do \
+	@echo "=== Live Z3 CEC: Closing BF16 & BF16->FP32 Wire-DAG <-> Spec Equivalence Gap ==="
+	@set -e; for f in CEC_BF16Mul_wire_vs_spec CEC_BF16Add_wire_vs_spec CEC_BF16MulToFp32_wire_vs_spec CEC_FP32Add_wire_vs_spec CEC_VALU_opt; do \
 	  res=$$(z3 gen/$$f.smt2 | head -n 1); \
 	  echo "  [POS] z3 gen/$$f.smt2 -> $$res"; \
 	  if [ "$$res" != "unsat" ]; then echo "[FAIL] CEC $$f returned $$res (expected unsat)!"; exit 1; fi; \
@@ -37,7 +37,15 @@ cec: gen
 	@res=$$(z3 gen/Mutant_CEC_BF16Mul_bug.smt2 | head -n 1); \
 	  echo "  [NEG] z3 gen/Mutant_CEC_BF16Mul_bug.smt2 -> $$res (mutant bug caught!)"; \
 	  if [ "$$res" != "sat" ]; then echo "[FAIL] Mutant returned $$res (expected sat)!"; exit 1; fi
-	@echo "=== ALL 3 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
+	@echo "=== ALL 5 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
+
+arcilator: gen
+	@echo "=== CIRCT arcilator LLVM IR Compilation (Single Core + Full 4-Core SoC) ==="
+	@set -e; for d in PipedTileCore LambdaMesh2x2SoC; do \
+	  firtool --format=fir --ir-hw --disable-all-randomization gen/$$d.fir -o gen/$${d}_hw.mlir; \
+	  arcilator gen/$${d}_hw.mlir --emit-llvm -o gen/$${d}_arc.ll; \
+	  echo "  [ARC PASS] $$d -> FIRRTL -> HW MLIR -> arcilator LLVM IR ($$(wc -l < gen/$${d}_arc.ll) lines)"; \
+	done
 
 pnr: gen
 	chmod +x scripts/pnr_ecp5.sh
