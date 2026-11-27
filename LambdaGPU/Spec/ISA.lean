@@ -1,3 +1,5 @@
+import LambdaGPU.HDL.BF16
+
 /-!
 # λISA-64 — Zero-Compromise 64-Bit Native GPU Instruction Set Architecture
 
@@ -173,6 +175,14 @@ namespace Op
   def V_BF16_MAC     : BitVec 8 := 0x34#8
   def V_BF16_RELU    : BitVec 8 := 0x35#8
   def V_BF16_MAX     : BitVec 8 := 0x36#8
+  def V_FP32_TO_BF16 : BitVec 8 := 0x37#8
+  def V_BF16_TO_FP32 : BitVec 8 := 0x38#8
+  def V_FP32_MAX     : BitVec 8 := 0x39#8
+  def V_BF16_EXP2    : BitVec 8 := 0x3A#8
+  def V_BF16_RCP     : BitVec 8 := 0x3B#8
+  def V_BF16_ADD     : BitVec 8 := 0x3C#8
+  def V_BF16_SUB     : BitVec 8 := 0x3D#8
+  def V_BF16_MUL     : BitVec 8 := 0x3E#8
 
   -- Memory (0x50..0x5F)
   def LDG            : BitVec 8 := 0x50#8
@@ -232,6 +242,27 @@ def valuSpec (opcode : BitVec 8) (a b c : BitVec 32) : BitVec 32 :=
     let mB := BitVec.extractLsb' 0 15 b
     let aGeB := if sA != sB then !sA else if !sA then !(BitVec.ult mA mB) else BitVec.ult mA mB
     BitVec.zeroExtend 32 (BitVec.extractLsb' 0 16 (if aGeB then a else b))
+  else if opcode == Op.V_FP32_TO_BF16 then
+    BitVec.zeroExtend 32 (BitVec.extractLsb' 16 16 a)
+  else if opcode == Op.V_BF16_TO_FP32 then
+    (BitVec.extractLsb' 0 16 a) ++ 0#16
+  else if opcode == Op.V_FP32_MAX then
+    let sA := BitVec.extractLsb' 31 1 a == 1#1
+    let sB := BitVec.extractLsb' 31 1 b == 1#1
+    let mA := BitVec.extractLsb' 0 31 a
+    let mB := BitVec.extractLsb' 0 31 b
+    let aGeB := if sA != sB then !sA else if !sA then !(BitVec.ult mA mB) else BitVec.ult mA mB
+    if aGeB then a else b
+  else if opcode == Op.V_BF16_EXP2 then
+    BitVec.zeroExtend 32 (LambdaGPU.HDL.BF16.bf16Exp2Spec (BitVec.extractLsb' 0 16 a))
+  else if opcode == Op.V_BF16_RCP then
+    BitVec.zeroExtend 32 (LambdaGPU.HDL.BF16.bf16RcpSpec (BitVec.extractLsb' 0 16 a))
+  else if opcode == Op.V_BF16_ADD then
+    BitVec.zeroExtend 32 (LambdaGPU.HDL.BF16.bf16AddSpec (BitVec.extractLsb' 0 16 a) (BitVec.extractLsb' 0 16 b))
+  else if opcode == Op.V_BF16_SUB then
+    BitVec.zeroExtend 32 (LambdaGPU.HDL.BF16.bf16AddSpec (BitVec.extractLsb' 0 16 a) (BitVec.extractLsb' 0 16 b ^^^ 0x8000#16))
+  else if opcode == Op.V_BF16_MUL then
+    BitVec.zeroExtend 32 (LambdaGPU.HDL.BF16.bf16MulSpec (BitVec.extractLsb' 0 16 a) (BitVec.extractLsb' 0 16 b))
   else 0#32
 
 /-- Pure specification of the 32-bit Scalar ALU. -/

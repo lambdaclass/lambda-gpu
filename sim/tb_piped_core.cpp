@@ -2,12 +2,24 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
+#include <algorithm>
 #include <deque>
 #include <vector>
 #include <verilated.h>
 
 #include "VPipedTileCore.h"
 #include "../gen/v2_golden_tests.h"
+
+static float u32_to_f32(uint32_t u) {
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static double bf16_to_f64(uint32_t w) {
+  return (double)u32_to_f32((w & 0xFFFFu) << 16);
+}
 
 struct DramResp {
   int ready_cycle;
@@ -148,6 +160,47 @@ static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
         break;
       }
     }
+    if (ok && std::strcmp(t.name, "flash_softmax_attn_4x4") == 0 && dram_latency == 1) {
+      // Independent IEEE-754 float64 reference Softmax2(Q * K^T) * V check!
+      double Q[4][4], KT[4][4], V[4][4], S[4][4], P[4][4], Oref[4][4];
+      for (int i = 0; i < 16; ++i) {
+        Q[i/4][i%4]  = bf16_to_f64(t.init_gmem[i]);
+        KT[i/4][i%4] = bf16_to_f64(t.init_gmem[16 + i]);
+        V[i/4][i%4]  = bf16_to_f64(t.init_gmem[32 + i]);
+      }
+      double max_rowsum_err = 0.0;
+      for (int r = 0; r < 4; ++r) {
+        double m = -1e300;
+        for (int c = 0; c < 4; ++c) {
+          double acc = 0.0;
+          for (int k = 0; k < 4; ++k) acc += Q[r][k] * KT[k][c];
+          S[r][c] = acc;
+          m = std::max(m, acc);
+        }
+        double sum = 0.0;
+        for (int c = 0; c < 4; ++c) { P[r][c] = std::exp2(S[r][c] - m); sum += P[r][c]; }
+        double hw_rowsum = 0.0;
+        for (int c = 0; c < 4; ++c) {
+          P[r][c] /= sum;
+          hw_rowsum += bf16_to_f64(gmem[48 + r * 4 + c]);
+        }
+        max_rowsum_err = std::max(max_rowsum_err, std::fabs(hw_rowsum - 1.0));
+      }
+      double max_abs_err = 0.0, max_rel_err = 0.0;
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          double acc = 0.0;
+          for (int k = 0; k < 4; ++k) acc += P[r][k] * V[k][c];
+          Oref[r][c] = acc;
+          double hw = (double)u32_to_f32(gmem[t.check_off + r * 4 + c]);
+          double ae = std::fabs(hw - acc);
+          max_abs_err = std::max(max_abs_err, ae);
+          if (std::fabs(acc) > 1e-6) max_rel_err = std::max(max_rel_err, ae / std::fabs(acc));
+        }
+      }
+      std::printf("  [IEEE-f64 FlashAttention-2 Accuracy] max|rowSum(P)-1|=%.4f, max|O_hw-O_f64|=%.4f (rel=%.2f%%)\n",
+                  max_rowsum_err, max_abs_err, max_rel_err * 100.0);
+    }
   }
   return {ok, dut.perf_cycles_out, dut.perf_retired_out, dut.perf_mma_out,
           dut.perf_dma_out, dut.perf_stalls_out, dram_reads, dram_writes};
@@ -155,7 +208,7 @@ static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
 
 static int run_suite(int dram_latency) {
   std::printf("\n==========================================================================================\n");
-  std::printf("  λ-GPU v2.3 PipedTileCore (6-Stage + 3-Stage MMA + SyncBRAM) | DRAM_LATENCY = %2d cycles\n", dram_latency);
+  std::printf("  λ-GPU v2.4 PipedTileCore (6-Stage + 3-Stage MMA + Softmax ML + SyncBRAM) | DRAM_LATENCY = %2d cycles\n", dram_latency);
   std::printf("==========================================================================================\n");
   std::printf("%-28s | %6s | %6s | %6s | %5s | %6s | %6s | %s\n",
               "Kernel", "Cycles", "Ret", "MMA", "DMA", "Stalls", "Rd/Wr", "Status");

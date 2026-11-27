@@ -86,4 +86,56 @@ theorem fp32AddExpr_eval_eq_spec (env : HEnv) (a b : HExpr (.bv 32)) :
   unfold fp32AddExpr fp32AddSpec
   simp only [HExpr.eval, clz24Expr_eval_eq_spec, eval_bNot, eval_bAnd, eval_bOr, eval_bvSub]
 
+/-- **Shared-Multiplier Soundness Theorem**: Completing BF16 multiply from Stage EX0's
+    shared 32×32 lane multiplier low-16 product equals `bf16MulSpec` across ALL $2^{32}$ inputs! -/
+theorem bf16MulFromProd_eq_bf16Mul (a b : BitVec 16) :
+    let sigA : BitVec 32 := 0#24 ++ (1#1 ++ BitVec.extractLsb' 0 7 a)
+    let sigB : BitVec 32 := 0#24 ++ (1#1 ++ BitVec.extractLsb' 0 7 b)
+    bf16MulFromProdSpec a b (BitVec.extractLsb' 0 16 (sigA * sigB)) = bf16MulSpec a b := by
+  unfold bf16MulFromProdSpec bf16MulSpec
+  bv_decide
+
+theorem bf16MulFromProdExpr_eval_eq_spec (env : HEnv) (a b prod : HExpr (.bv 16)) :
+    (bf16MulFromProdExpr a b prod).eval env = bf16MulFromProdSpec (a.eval env) (b.eval env) (prod.eval env) := rfl
+
+theorem exp2Corr4Expr_eval_eq_spec (env : HEnv) (idx : HExpr (.bv 4)) :
+    (exp2Corr4Expr idx).eval env = exp2Corr4Spec (idx.eval env) := rfl
+
+theorem bf16Exp2Expr_eval_eq_spec (env : HEnv) (x : HExpr (.bv 16)) :
+    (bf16Exp2Expr x).eval env = bf16Exp2Spec (x.eval env) := by
+  unfold bf16Exp2Expr bf16Exp2Spec
+  simp only [HExpr.eval, exp2Corr4Expr_eval_eq_spec, eval_bNot, eval_bvSub]
+
+/-- **Positivity Invariant**: `bf16Exp2Spec x` ALWAYS has sign bit `0` (strictly non-negative)
+    across ALL 65,536 16-bit BF16 inputs! -/
+theorem bf16Exp2Spec_nonneg (x : BitVec 16) :
+    BitVec.extractLsb' 15 1 (bf16Exp2Spec x) = 0#1 := by
+  unfold bf16Exp2Spec exp2Corr4Spec
+  bv_decide
+
+/-- Exact algebraic vectors for hardware `V_BF16_EXP2` (`2^0=1, 2^1=2, 2^-1=0.5, 2^-2=0.25, 2^-64=0`). -/
+theorem bf16Exp2_exact_vectors :
+    bf16Exp2Spec 0x0000#16 = 0x3F80#16 ∧   -- 2^(0.0)   = 1.0
+    bf16Exp2Spec 0x3F80#16 = 0x4000#16 ∧   -- 2^(1.0)   = 2.0
+    bf16Exp2Spec 0xBF80#16 = 0x3F00#16 ∧   -- 2^(-1.0)  = 0.5
+    bf16Exp2Spec 0xC000#16 = 0x3E80#16 ∧   -- 2^(-2.0)  = 0.25
+    bf16Exp2Spec 0xC280#16 = 0x0000#16 := by -- 2^(-64.0) = 0.0 (FTZ)
+  decide
+
+theorem rcpLut32Expr_eval_eq_spec (env : HEnv) (idx : HExpr (.bv 5)) :
+    (rcpLut32Expr idx).eval env = rcpLut32Spec (idx.eval env) := rfl
+
+theorem bf16RcpExpr_eval_eq_spec (env : HEnv) (x : HExpr (.bv 16)) :
+    (bf16RcpExpr x).eval env = bf16RcpSpec (x.eval env) := by
+  unfold bf16RcpExpr bf16RcpSpec
+  simp only [HExpr.eval, rcpLut32Expr_eval_eq_spec, eval_bvSub]
+
+/-- Exact reciprocal laws on powers of 2 (`1/1=1, 1/2=0.5, 1/4=0.25, 1/0.5=2`). -/
+theorem bf16Rcp_exact_vectors :
+    bf16RcpSpec 0x3F80#16 = 0x3F80#16 ∧   -- 1 / 1.0 = 1.0
+    bf16RcpSpec 0x4000#16 = 0x3F00#16 ∧   -- 1 / 2.0 = 0.5
+    bf16RcpSpec 0x4080#16 = 0x3E80#16 ∧   -- 1 / 4.0 = 0.25
+    bf16RcpSpec 0x3F00#16 = 0x4000#16 := by -- 1 / 0.5 = 2.0
+  decide
+
 end LambdaGPU.Proofs

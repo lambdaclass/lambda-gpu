@@ -1,5 +1,6 @@
 import LambdaHDL
 import LambdaGPU.Spec.ISA
+import LambdaGPU.HDL.BF16
 
 /-!
 # Synthesizable λ-GPU Scalar & Vector ALUs on `lambda-hdl` (`LambdaGPU.HDL.ALU`)
@@ -13,6 +14,7 @@ namespace LambdaGPU.HDL
 
 open LambdaHDL HExpr
 open LambdaGPU.ISA
+open LambdaGPU.HDL.BF16
 
 /-- Packed 4×INT8 signed dot-product accumulate (`V_DP4A`) in pure `HExpr`. -/
 def dp4aExpr (a b acc : HExpr (.bv 32)) : HExpr (.bv 32) :=
@@ -55,7 +57,28 @@ def valuExpr (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) : HExpr (.bv 32) 
       let mA := HExpr.bvSlice a 0 15
       let mB := HExpr.bvSlice b 0 15
       let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
-      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32)
+      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32),
+    (opcode === .litBV Op.V_FP32_TO_BF16,
+      HExpr.bvZext (HExpr.bvSlice a 16 16) 32),
+    (opcode === .litBV Op.V_BF16_TO_FP32,
+      HExpr.bvCat (HExpr.bvSlice a 0 16) (.litBV 0#16)),
+    (opcode === .litBV Op.V_FP32_MAX,
+      let sA := HExpr.bvSlice a 31 1 === .litBV 1#1
+      let sB := HExpr.bvSlice b 31 1 === .litBV 1#1
+      let mA := HExpr.bvSlice a 0 31
+      let mB := HExpr.bvSlice b 0 31
+      let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
+      .mux aGeB a b),
+    (opcode === .litBV Op.V_BF16_EXP2,
+      HExpr.bvZext (bf16Exp2Expr (HExpr.bvSlice a 0 16)) 32),
+    (opcode === .litBV Op.V_BF16_RCP,
+      HExpr.bvZext (bf16RcpExpr (HExpr.bvSlice a 0 16)) 32),
+    (opcode === .litBV Op.V_BF16_ADD,
+      HExpr.bvZext (bf16AddExpr (HExpr.bvSlice a 0 16) (HExpr.bvSlice b 0 16)) 32),
+    (opcode === .litBV Op.V_BF16_SUB,
+      HExpr.bvZext (bf16AddExpr (HExpr.bvSlice a 0 16) (HExpr.bvSlice b 0 16 ^^^ .litBV 0x8000#16)) 32),
+    (opcode === .litBV Op.V_BF16_MUL,
+      HExpr.bvZext (bf16MulExpr (HExpr.bvSlice a 0 16) (HExpr.bvSlice b 0 16)) 32)
   ] (.litBV (0#32))
 
 /-- Packed 4×INT8 signed dot-product (`∑ a_byte[k] * b_byte[k]`, without `acc`) for Stage EX0. -/
@@ -70,11 +93,13 @@ def dp4aDotExpr (a b : HExpr (.bv 32)) : HExpr (.bv 32) :=
   let b3 := HExpr.bvSext (HExpr.bvSlice b 24 8) 32
   a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
 
-/-- **5-Stage Pipelined EX1 Vector Lane ALU (ZERO Multipliers!)**:
-    Accepts pre-computed registered products `mulAB` (`a * b`) and `dpDot` (`dp4aDot a b`)
-    from Stage EX0, cutting the `vgpr → MULT18X18D → valuMux` critical path cleanly in half!
+/-- **6-Stage Pipelined EX1 Vector Lane ALU (ZERO Multipliers!)**:
+    Accepts pre-computed registered products `mulAB` (`a * b`), `dpDot` (`dp4aDot a b`),
+    and wire-factored BF16 ML/Softmax results (`bfExp2`, `bfRcp`, `bfAddSub`, `bfMul`) —
+    keeping Stage EX1 100% multiplier-free and strictly linear-size!
     Proved bit-exact against `valuSpec` in `ALUProofs.valuFromMulExpr_eval_eq_spec`! -/
-def valuFromMulExpr (opcode : HExpr (.bv 8)) (a b c mulAB dpDot : HExpr (.bv 32)) : HExpr (.bv 32) :=
+def valuFromMulExpr (opcode : HExpr (.bv 8)) (a b c mulAB dpDot : HExpr (.bv 32))
+    (bfExp2 bfRcp bfAddSub bfMul : HExpr (.bv 16)) : HExpr (.bv 32) :=
   let shamt := HExpr.bvSlice b 0 5
   let isSlt := HExpr.bvSlt a b
   let cNZ   := ~~~(c === .litBV (0#32))
@@ -102,7 +127,23 @@ def valuFromMulExpr (opcode : HExpr (.bv 8)) (a b c mulAB dpDot : HExpr (.bv 32)
       let mA := HExpr.bvSlice a 0 15
       let mB := HExpr.bvSlice b 0 15
       let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
-      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32)
+      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32),
+    (opcode === .litBV Op.V_FP32_TO_BF16,
+      HExpr.bvZext (HExpr.bvSlice a 16 16) 32),
+    (opcode === .litBV Op.V_BF16_TO_FP32,
+      HExpr.bvCat (HExpr.bvSlice a 0 16) (.litBV 0#16)),
+    (opcode === .litBV Op.V_FP32_MAX,
+      let sA := HExpr.bvSlice a 31 1 === .litBV 1#1
+      let sB := HExpr.bvSlice b 31 1 === .litBV 1#1
+      let mA := HExpr.bvSlice a 0 31
+      let mB := HExpr.bvSlice b 0 31
+      let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
+      .mux aGeB a b),
+    (opcode === .litBV Op.V_BF16_EXP2, HExpr.bvZext bfExp2 32),
+    (opcode === .litBV Op.V_BF16_RCP,  HExpr.bvZext bfRcp 32),
+    (opcode === .litBV Op.V_BF16_ADD,  HExpr.bvZext bfAddSub 32),
+    (opcode === .litBV Op.V_BF16_SUB,  HExpr.bvZext bfAddSub 32),
+    (opcode === .litBV Op.V_BF16_MUL,  HExpr.bvZext bfMul 32)
   ] (.litBV (0#32))
 
 /-- **5-Stage Pipelined EX1 Scalar ALU (ZERO Multipliers!)**:

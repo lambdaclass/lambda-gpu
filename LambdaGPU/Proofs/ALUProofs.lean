@@ -2,6 +2,7 @@ import Std.Tactic.BVDecide
 import LambdaHDL
 import LambdaGPU.Spec.ISA
 import LambdaGPU.HDL.ALU
+import LambdaGPU.Proofs.BF16Proofs
 
 /-!
 # Machine-Checked `LambdaHDL` ALU Equivalence Proofs (`LambdaGPU.Proofs.ALUProofs`)
@@ -32,6 +33,10 @@ theorem saluExpr_eval_eq_spec (env : HEnv)
 theorem valuExpr_eval_eq_spec (env : HEnv)
     (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) :
     (valuExpr opcode a b c).eval env = valuSpec (opcode.eval env) (a.eval env) (b.eval env) (c.eval env) := by
+  unfold valuExpr valuSpec
+  simp only [HExpr.priorityMux, List.foldr, HExpr.eval,
+    bf16Exp2Expr_eval_eq_spec, bf16RcpExpr_eval_eq_spec,
+    bf16AddExpr_eval_eq_spec, bf16MulExpr_eval_eq_spec]
   rfl
 
 /-- Optimized `valuExpr` (after `LambdaHDL.HExpr.opt`) STILL equals `valuSpec` unconditionally! -/
@@ -40,24 +45,43 @@ theorem valuExpr_opt_eq_spec (env : HEnv)
     ((valuExpr opcode a b c).opt).eval env = valuSpec (opcode.eval env) (a.eval env) (b.eval env) (c.eval env) := by
   rw [LambdaHDL.Proofs.eval_opt, valuExpr_eval_eq_spec]
 
-/-- **5-Stage Pipelined `EX0 → EX1` Scalar ALU Soundness**:
+/-- **6-Stage Pipelined `EX0 → EX1` Scalar ALU Soundness**:
     Evaluating `saluFromMulExpr` with Stage-EX0's registered `a * b` equals `saluSpec`! -/
 theorem saluFromMulExpr_eval_eq_spec (env : HEnv)
     (opcode : HExpr (.bv 8)) (a b : HExpr (.bv 32)) :
     (saluFromMulExpr opcode a b (a * b)).eval env = saluSpec (opcode.eval env) (a.eval env) (b.eval env) := rfl
 
-/-- **5-Stage Pipelined `EX0 → EX1` Vector ALU Soundness**:
-    Evaluating `valuFromMulExpr` with Stage-EX0's registered `a * b` and `dp4aDotExpr a b`
+/-- **6-Stage Pipelined `EX0 → EX1` Vector ALU Soundness (ALL 25 VALU + Softmax ML Opcodes)**:
+    Evaluating `valuFromMulExpr` with Stage-EX0's registered products and shared `bf16AddSub`
     produces bit-for-bit identical results to `valuSpec` across ALL opcodes and 32-bit inputs! -/
 theorem valuFromMulExpr_eval_eq_spec (env : HEnv)
     (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) :
-    (valuFromMulExpr opcode a b c (a * b) (dp4aDotExpr a b)).eval env =
+    let bfA := HExpr.bvSlice a 0 16
+    let bfB := HExpr.bvSlice b 0 16
+    let bfBSub := HExpr.mux (HExpr.bvEq opcode (.litBV Op.V_BF16_SUB)) (bfB ^^^ .litBV 0x8000#16) bfB
+    (valuFromMulExpr opcode a b c (a * b) (dp4aDotExpr a b)
+      (LambdaGPU.HDL.BF16.bf16Exp2Expr bfA)
+      (LambdaGPU.HDL.BF16.bf16RcpExpr bfA)
+      (LambdaGPU.HDL.BF16.bf16AddExpr bfA bfBSub)
+      (LambdaGPU.HDL.BF16.bf16MulExpr bfA bfB)).eval env =
       valuSpec (opcode.eval env) (a.eval env) (b.eval env) (c.eval env) := by
-  simp only [valuFromMulExpr, valuSpec, dp4aDotExpr, dp4aSpec, HExpr.priorityMux, List.foldr, HExpr.eval]
+  dsimp only
+  unfold valuFromMulExpr valuSpec dp4aDotExpr dp4aSpec
+  simp only [HExpr.priorityMux, List.foldr, HExpr.eval,
+    bf16Exp2Expr_eval_eq_spec, bf16RcpExpr_eval_eq_spec,
+    bf16AddExpr_eval_eq_spec, bf16MulExpr_eval_eq_spec]
   have hdp : ∀ (acc p0 p1 p2 p3 : BitVec 32), acc + (p0 + p1 + p2 + p3) = acc + p0 + p1 + p2 + p3 := by
     intro acc p0 p1 p2 p3; simp only [BitVec.add_assoc]
   rw [hdp]
-  rfl
+  by_cases hsub : (opcode.eval env == Op.V_BF16_SUB) = true
+  · have hne : (opcode.eval env == Op.V_BF16_ADD) = false := by
+      have heq : opcode.eval env = Op.V_BF16_SUB := beq_iff_eq.mp hsub
+      rw [heq]; decide
+    simp only [hsub, hne, ↓reduceIte]
+    rfl
+  · have hf : (opcode.eval env == Op.V_BF16_SUB) = false := Bool.eq_false_iff.mpr hsub
+    simp only [hf, Bool.false_eq_true, ↓reduceIte]
+    rfl
 
 private theorem activeMask_bv (e q1 q2 q3 : BitVec 4) (pr : BitVec 3) :
     BitVec.zeroExtend 32

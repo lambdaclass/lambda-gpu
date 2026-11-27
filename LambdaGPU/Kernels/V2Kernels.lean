@@ -187,6 +187,57 @@ def bf16FusedAttn4x4Kernel (baseQ baseKT baseV baseTmpP baseOut : Nat) : Array I
   s_end
 ]
 
+/-- **True Mixed-Precision Online-Softmax FlashAttention-2 (`O_fp32 = Softmax2(Q_bf16 × Kᵀ_bf16) × V_bf16`)**:
+    100% hardware-executed end-to-end on λ-GPU v2.4:
+    1. **Stage 1 (`W_MMA_BF16_F32`)**: Computes 4×4 attention scores `S = Q × Kᵀ` in full IEEE FP32 in `TMEM[0]`.
+    2. **Stage 2 (Warp-Parallel Numerically-Stable Softmax)**: For each row `r ∈ 0..3`:
+       - Drains FP32 row `S[r, 0..3]` via `T_MOV` and casts to BF16 (`V_FP32_TO_BF16`)
+       - Computes row maximum `m_r = max_j S[r, j]` via 2-step `V_SHFL XOR` + `V_BF16_MAX`
+       - Shifts & exponentiates `e_j = 2^(S[r, j] - m_r)` via `V_BF16_SUB` + zero-DSP `V_BF16_EXP2`
+       - Computes row sum `l_r = ∑_j e_j` via 2-step `V_SHFL XOR` + `V_BF16_ADD`
+       - Normalizes `P[r, j] = e_j * (1 / l_r)` via zero-DSP `V_BF16_RCP` + shared-DSP `V_BF16_MUL`
+       - Stores normalized probability row `P[r, 0..3]` to `tmpP`.
+    3. **Stage 3 (`W_MMA_BF16_F32`)**: Computes final attention output `O = P × V` in full IEEE FP32! -/
+def flashSoftmaxAttn4x4Kernel (baseQ baseKT baseV baseTmpP baseOut : Nat) : Array InstrWord :=
+  let softmaxRow (r : Nat) : Array InstrWord := #[
+    t_mov 1 0 r (waitMask := 0x2#4),           -- v1 = S_fp32[r, lane]
+    v_fp32_to_bf16 1 (v 1),                    -- v1 = S_bf16[r, lane]
+    v_shfl_xor 2 (v 1) (k 1),                  -- butterfly max step 1
+    v_bf16_max 3 (v 1) (v 2),
+    v_shfl_xor 2 (v 3) (k 2),                  -- butterfly max step 2 -> v3 = m_r
+    v_bf16_max 3 (v 3) (v 2),
+    v_bf16_sub 4 (v 1) (v 3),                  -- v4 = S[r, lane] - m_r <= 0
+    v_bf16_exp2 4 (v 4),                       -- v4 = 2^(S - m_r) in (0, 1]
+    v_shfl_xor 2 (v 4) (k 1),                  -- butterfly sum step 1
+    v_bf16_add 5 (v 4) (v 2),
+    v_shfl_xor 2 (v 5) (k 2),                  -- butterfly sum step 2 -> v5 = l_r
+    v_bf16_add 5 (v 5) (v 2),
+    v_bf16_rcp 5 (v 5),                        -- v5 = 1 / l_r
+    v_bf16_mul 4 (v 4) (v 5),                  -- v4 = P[r, lane] = e / l_r
+    stg (s 10) laneId (v 4) (Int.ofNat (r * 4))
+  ]
+  #[
+    s_movi 8  (BitVec.ofNat 32 baseQ),
+    s_movi 9  (BitVec.ofNat 32 baseKT),
+    s_movi 10 (BitVec.ofNat 32 baseTmpP),
+    t_clear 0,
+    dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2)
+  ] ++ softmaxRow 0 ++ softmaxRow 1 ++ softmaxRow 2 ++ softmaxRow 3 ++ #[
+    s_movi 11 (BitVec.ofNat 32 baseV),
+    s_movi 12 (BitVec.ofNat 32 baseOut),
+    t_clear 0,
+    dma_push 0 (s 10) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 11) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2),
+    t_mov 1 0 0 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 0,
+    t_mov 1 0 1 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 4,
+    t_mov 1 0 2 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 8,
+    t_mov 1 0 3 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 12,
+    s_end
+  ]
+
 /-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head running concurrently alongside Cores 0-2!)**: -/
 def meshNoCCore3BF16 (baseA baseB baseC : Nat) : Array InstrWord :=
   bf16Gemm4x4Kernel baseA baseB baseC

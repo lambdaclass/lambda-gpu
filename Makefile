@@ -28,8 +28,8 @@ verilator: firtool
 	./sim/obj_v2_soc/VLambdaMesh2x2SoC
 
 cec: gen
-	@echo "=== Live Z3 CEC: Closing BF16 & BF16->FP32 Wire-DAG <-> Spec Equivalence Gap ==="
-	@set -e; for f in CEC_BF16Mul_wire_vs_spec CEC_BF16Add_wire_vs_spec CEC_BF16MulToFp32_wire_vs_spec CEC_FP32Add_wire_vs_spec CEC_VALU_opt; do \
+	@echo "=== Live Z3 CEC: Closing BF16, Softmax Transcendental & BF16->FP32 Wire-DAG <-> Spec Gap ==="
+	@set -e; for f in CEC_BF16Mul_wire_vs_spec CEC_BF16Add_wire_vs_spec CEC_BF16MulToFp32_wire_vs_spec CEC_FP32Add_wire_vs_spec CEC_BF16Exp2_wire_vs_spec CEC_BF16Rcp_wire_vs_spec CEC_BF16MulFromProd_wire_vs_spec CEC_VALU_opt; do \
 	  res=$$(z3 gen/$$f.smt2 | head -n 1); \
 	  echo "  [POS] z3 gen/$$f.smt2 -> $$res"; \
 	  if [ "$$res" != "unsat" ]; then echo "[FAIL] CEC $$f returned $$res (expected unsat)!"; exit 1; fi; \
@@ -37,7 +37,7 @@ cec: gen
 	@res=$$(z3 gen/Mutant_CEC_BF16Mul_bug.smt2 | head -n 1); \
 	  echo "  [NEG] z3 gen/Mutant_CEC_BF16Mul_bug.smt2 -> $$res (mutant bug caught!)"; \
 	  if [ "$$res" != "sat" ]; then echo "[FAIL] Mutant returned $$res (expected sat)!"; exit 1; fi
-	@echo "=== ALL 5 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
+	@echo "=== ALL 8 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
 
 arcilator: gen
 	@echo "=== CIRCT arcilator LLVM IR Compilation (Single Core + Full 4-Core SoC) ==="

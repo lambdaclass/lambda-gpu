@@ -40,6 +40,13 @@ open LambdaGPU.Compiler
 #print axioms bf16MulToFp32_hi16_eq_bf16Mul
 #print axioms bf16MulToFp32Expr_eval_eq_spec
 #print axioms fp32AddExpr_eval_eq_spec
+#print axioms bf16MulFromProd_eq_bf16Mul
+#print axioms bf16MulFromProdExpr_eval_eq_spec
+#print axioms bf16Exp2Expr_eval_eq_spec
+#print axioms bf16Exp2Spec_nonneg
+#print axioms bf16Exp2_exact_vectors
+#print axioms bf16RcpExpr_eval_eq_spec
+#print axioms bf16Rcp_exact_vectors
 
 -- Warp Scheduler, TQUEUE & SASS Barrier Invariants
 #print axioms rrSelect4_work_conserving

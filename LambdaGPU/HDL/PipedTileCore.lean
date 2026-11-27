@@ -482,13 +482,17 @@ private def declExecuteA : ModuleM Unit := do
   let _ ← wire "s2_imm32"  (HExpr.bvCat s2Src1 (HExpr.bvCat s2Src2 (bvRef 16 "s2_imm16")))
   let _ ← wire "s2_simm16" (HExpr.bvSext (bvRef 16 "s2_imm16") 32)
   -- Stage EX0 Multipliers ONLY (pure FF `s2r_*` -> MULT18X18D -> FF `s25_*`: ZERO BRAM / ZERO resolveOpnd!)
+  -- Shares `ex0_vmul0..3` between INT32 `V_MUL`/`V_MAC` and `V_BF16_MUL` mantissa multiply (ZERO extra DSPs!)
   let rA0 := bvRef 32 "s2r_a0"; let rA1 := bvRef 32 "s2r_a1"; let rA2 := bvRef 32 "s2r_a2"; let rA3 := bvRef 32 "s2r_a3"
   let rB0 := bvRef 32 "s2r_b0"; let rB1 := bvRef 32 "s2r_b1"; let rB2 := bvRef 32 "s2r_b2"; let rB3 := bvRef 32 "s2r_b3"
+  let ex0IsBfMul ← wire "ex0_is_bfmul" (bvRef 8 "s2r_op" === .litBV Op.V_BF16_MUL)
+  let bfSig32 (x : HExpr (.bv 32)) : HExpr (.bv 32) :=
+    HExpr.bvCat (.litBV 0#24) (HExpr.bvCat (.litBV 1#1) (HExpr.bvSlice x 0 7))
   let _ ← wire "ex0_smul"  (bvRef 32 "s2r_sc_a" * bvRef 32 "s2r_sc_b")
-  let _ ← wire "ex0_vmul0" (rA0 * rB0)
-  let _ ← wire "ex0_vmul1" (rA1 * rB1)
-  let _ ← wire "ex0_vmul2" (rA2 * rB2)
-  let _ ← wire "ex0_vmul3" (rA3 * rB3)
+  let _ ← wire "ex0_vmul0" (HExpr.mux ex0IsBfMul (bfSig32 rA0) rA0 * HExpr.mux ex0IsBfMul (bfSig32 rB0) rB0)
+  let _ ← wire "ex0_vmul1" (HExpr.mux ex0IsBfMul (bfSig32 rA1) rA1 * HExpr.mux ex0IsBfMul (bfSig32 rB1) rB1)
+  let _ ← wire "ex0_vmul2" (HExpr.mux ex0IsBfMul (bfSig32 rA2) rA2 * HExpr.mux ex0IsBfMul (bfSig32 rB2) rB2)
+  let _ ← wire "ex0_vmul3" (HExpr.mux ex0IsBfMul (bfSig32 rA3) rA3 * HExpr.mux ex0IsBfMul (bfSig32 rB3) rB3)
   let _ ← wire "ex0_dp0"   (dp4aDotExpr rA0 rB0)
   let _ ← wire "ex0_dp1"   (dp4aDotExpr rA1 rB1)
   let _ ← wire "ex0_dp2"   (dp4aDotExpr rA2 rB2)
@@ -502,11 +506,37 @@ private def declExecuteB : ModuleM Unit := do
   let opC0 := bvRef 32 "s25_c0"; let opC1 := bvRef 32 "s25_c1"; let opC2 := bvRef 32 "s25_c2"; let opC3 := bvRef 32 "s25_c3"
   let s25Act := bvRef 4 "s25_active"
 
+  let isBfSub ← wire "ex_is_bfsub" (s25OpW === .litBV Op.V_BF16_SUB)
+  let bfA0 := HExpr.bvSlice opA0 0 16; let bfB0 := .mux isBfSub (HExpr.bvSlice opB0 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB0 0 16)
+  let bfA1 := HExpr.bvSlice opA1 0 16; let bfB1 := .mux isBfSub (HExpr.bvSlice opB1 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB1 0 16)
+  let bfA2 := HExpr.bvSlice opA2 0 16; let bfB2 := .mux isBfSub (HExpr.bvSlice opB2 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB2 0 16)
+  let bfA3 := HExpr.bvSlice opA3 0 16; let bfB3 := .mux isBfSub (HExpr.bvSlice opB3 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB3 0 16)
+
+  let bfAdd0 ← bf16AddWire "vbfa0" bfA0 bfB0
+  let bfAdd1 ← bf16AddWire "vbfa1" bfA1 bfB1
+  let bfAdd2 ← bf16AddWire "vbfa2" bfA2 bfB2
+  let bfAdd3 ← bf16AddWire "vbfa3" bfA3 bfB3
+
+  let bfMul0 ← bf16MulFromProdWire "vbfm0" bfA0 (HExpr.bvSlice opB0 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul0") 0 16)
+  let bfMul1 ← bf16MulFromProdWire "vbfm1" bfA1 (HExpr.bvSlice opB1 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul1") 0 16)
+  let bfMul2 ← bf16MulFromProdWire "vbfm2" bfA2 (HExpr.bvSlice opB2 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul2") 0 16)
+  let bfMul3 ← bf16MulFromProdWire "vbfm3" bfA3 (HExpr.bvSlice opB3 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul3") 0 16)
+
+  let bfExp0 ← bf16Exp2Wire "vbfe0" bfA0
+  let bfExp1 ← bf16Exp2Wire "vbfe1" bfA1
+  let bfExp2 ← bf16Exp2Wire "vbfe2" bfA2
+  let bfExp3 ← bf16Exp2Wire "vbfe3" bfA3
+
+  let bfRcp0 ← bf16RcpWire "vbfr0" bfA0
+  let bfRcp1 ← bf16RcpWire "vbfr1" bfA1
+  let bfRcp2 ← bf16RcpWire "vbfr2" bfA2
+  let bfRcp3 ← bf16RcpWire "vbfr3" bfA3
+
   let saluRes ← wire "ex_salu" (saluFromMulExpr s25OpW (bvRef 32 "s25_sc_a") (bvRef 32 "s25_sc_b") (bvRef 32 "s25_smul"))
-  let valu0 ← wire "ex_valu0" (valuFromMulExpr s25OpW opA0 opB0 opC0 (bvRef 32 "s25_vmul0") (bvRef 32 "s25_dp0"))
-  let valu1 ← wire "ex_valu1" (valuFromMulExpr s25OpW opA1 opB1 opC1 (bvRef 32 "s25_vmul1") (bvRef 32 "s25_dp1"))
-  let valu2 ← wire "ex_valu2" (valuFromMulExpr s25OpW opA2 opB2 opC2 (bvRef 32 "s25_vmul2") (bvRef 32 "s25_dp2"))
-  let valu3 ← wire "ex_valu3" (valuFromMulExpr s25OpW opA3 opB3 opC3 (bvRef 32 "s25_vmul3") (bvRef 32 "s25_dp3"))
+  let valu0 ← wire "ex_valu0" (valuFromMulExpr s25OpW opA0 opB0 opC0 (bvRef 32 "s25_vmul0") (bvRef 32 "s25_dp0") bfExp0 bfRcp0 bfAdd0 bfMul0)
+  let valu1 ← wire "ex_valu1" (valuFromMulExpr s25OpW opA1 opB1 opC1 (bvRef 32 "s25_vmul1") (bvRef 32 "s25_dp1") bfExp1 bfRcp1 bfAdd1 bfMul1)
+  let valu2 ← wire "ex_valu2" (valuFromMulExpr s25OpW opA2 opB2 opC2 (bvRef 32 "s25_vmul2") (bvRef 32 "s25_dp2") bfExp2 bfRcp2 bfAdd2 bfMul2)
+  let valu3 ← wire "ex_valu3" (valuFromMulExpr s25OpW opA3 opB3 opC3 (bvRef 32 "s25_vmul3") (bvRef 32 "s25_dp3") bfExp3 bfRcp3 bfAdd3 bfMul3)
 
   let shflMode := HExpr.bvSlice (bvRef 16 "s25_imm16") 0 2
   let shfl0 ← wire "ex_shfl0" (shflLaneVal 0 shflMode (HExpr.bvSlice opB0 0 2) opA0 opA1 opA2 opA3)
@@ -573,7 +603,7 @@ private def declExecuteB : ModuleM Unit := do
   -- EX1 control & result muxes
   let isSalu := HExpr.bvUle (.litBV 0x01#8) s25OpW &&& HExpr.bvUle s25OpW (.litBV 0x0C#8)
   let isValu := (HExpr.bvUle (.litBV 0x20#8) s25OpW &&& HExpr.bvUle s25OpW (.litBV 0x2F#8) &&& ~~~(s25OpW === .litBV Op.V_MOVI)) |||
-                (s25OpW === .litBV Op.V_BF16_RELU) ||| (s25OpW === .litBV Op.V_BF16_MAX)
+                (HExpr.bvUle (.litBV 0x35#8) s25OpW &&& HExpr.bvUle s25OpW (.litBV 0x3E#8))
   let isShfl := s25OpW === .litBV Op.V_SHFL
   let isTMov := s25OpW === .litBV Op.T_MOV
   let isVMovi := s25OpW === .litBV Op.V_MOVI

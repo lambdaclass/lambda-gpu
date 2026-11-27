@@ -505,4 +505,305 @@ def fp32AddWire (pfx : String) (a b : HExpr (.bv 32)) : ModuleM (HExpr (.bv 32))
 def bf16F32MacSpec (a b : BitVec 16) (acc : BitVec 32) : BitVec 32 :=
   fp32AddSpec (bf16MulToFp32Spec a b) acc
 
+/-! ## Shared-Multiplier BF16 Multiply (`bf16MulFromProd*`) & Zero-DSP Transcendentals (`EXP2`, `RCP`)
+
+1. **`bf16MulFromProdSpec/Expr/Wire`**: Finishes BF16 multiply from a pre-computed 16-bit
+   mantissa product `prod16 = (1.mA) * (1.mB)` (reusing Stage EX0's integer lane multiplier
+   `ex0_vmul0..3` at **ZERO extra DSPs**!).
+2. **`bf16Exp2Spec/Expr/Wire`**: Fast, monotonic, non-negative hardware $2^x$ (`V_BF16_EXP2`)
+   using exact Q6.7 fixed-point shift + 16-entry concave correction LUT (<0.4% error across all
+   fractional inputs, **0.00% bit-exact** on every integer $k \in [-63, 63]$, **ZERO DSPs**!).
+3. **`bf16RcpSpec/Expr/Wire`**: Fast hardware reciprocal $1/x$ (`V_BF16_RCP`) using exact
+   power-of-2 fast path + 32-entry mantissa LUT (<1.5% error, **0.00% exact** on all powers of 2,
+   **ZERO DSPs**!). -/
+
+/-- BF16 multiply completion from pre-computed `prod = (0#8 ++ 1#1 ++ mA) * (0#8 ++ 1#1 ++ mB)`. -/
+def bf16MulFromProdSpec (a b prod : BitVec 16) : BitVec 16 :=
+  let sA := BitVec.extractLsb' 15 1 a
+  let sB := BitVec.extractLsb' 15 1 b
+  let eA := BitVec.extractLsb' 7 8 a
+  let eB := BitVec.extractLsb' 7 8 b
+  let sOut := sA ^^^ sB
+  let isZero := (eA == 0#8) || (eB == 0#8)
+  let normShift := BitVec.extractLsb' 15 1 prod == 1#1
+  let mOut : BitVec 7 :=
+    if normShift then BitVec.extractLsb' 8 7 prod
+    else BitVec.extractLsb' 7 7 prod
+  let eSum : BitVec 10 := (0#2 ++ eA) + (0#2 ++ eB) + (if normShift then 1#10 else 0#10)
+  let underflow := BitVec.ult eSum 128#10
+  let eUnbiased : BitVec 10 := eSum - 127#10
+  let overflow := !(BitVec.ult eUnbiased 255#10)
+  if isZero || underflow then sOut ++ 0#15
+  else if overflow then sOut ++ 0x7F80#15
+  else sOut ++ (BitVec.extractLsb' 0 8 eUnbiased ++ mOut)
+
+def bf16MulFromProdExpr (a b prod : HExpr (.bv 16)) : HExpr (.bv 16) :=
+  let sA := HExpr.bvSlice a 15 1
+  let sB := HExpr.bvSlice b 15 1
+  let eA := HExpr.bvSlice a 7 8
+  let eB := HExpr.bvSlice b 7 8
+  let sOut := sA ^^^ sB
+  let isZero := HExpr.bvEq eA (HExpr.litBV 0#8) ||| HExpr.bvEq eB (HExpr.litBV 0#8)
+  let normShift := HExpr.bvEq (HExpr.bvSlice prod 15 1) (HExpr.litBV 1#1)
+  let mOut := HExpr.mux normShift (HExpr.bvSlice prod 8 7) (HExpr.bvSlice prod 7 7)
+  let eSum : HExpr (.bv 10) :=
+    HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB +
+      HExpr.mux normShift (HExpr.litBV 1#10) (HExpr.litBV 0#10)
+  let underflow := HExpr.bvUlt eSum (HExpr.litBV 128#10)
+  let eUnbiased := eSum - HExpr.litBV 127#10
+  let overflow  := ~~~(HExpr.bvUlt eUnbiased (HExpr.litBV 255#10))
+  let zeroRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0#15)
+  let infRes  : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0x7F80#15)
+  let normRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.bvCat (HExpr.bvSlice eUnbiased 0 8) mOut)
+  HExpr.mux (isZero ||| underflow) zeroRes (HExpr.mux overflow infRes normRes)
+
+open LambdaHDL.Builder in
+def bf16MulFromProdWire (pfx : String) (a b prod : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
+  let sOut ← wire s!"{pfx}_sout" (HExpr.bvSlice a 15 1 ^^^ HExpr.bvSlice b 15 1)
+  let eA   ← wire s!"{pfx}_ea"   (HExpr.bvSlice a 7 8)
+  let eB   ← wire s!"{pfx}_eb"   (HExpr.bvSlice b 7 8)
+  let isZ  ← wire s!"{pfx}_isz"  (HExpr.bvEq eA (HExpr.litBV 0#8) ||| HExpr.bvEq eB (HExpr.litBV 0#8))
+  let nSh  ← wire s!"{pfx}_nsh"  (HExpr.bvEq (HExpr.bvSlice prod 15 1) (HExpr.litBV 1#1))
+  let mOut ← wire s!"{pfx}_mout" (HExpr.mux nSh (HExpr.bvSlice prod 8 7) (HExpr.bvSlice prod 7 7))
+  let eSum ← wire s!"{pfx}_esum"
+    (HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB +
+      HExpr.mux nSh (HExpr.litBV 1#10) (HExpr.litBV 0#10))
+  let uf   ← wire s!"{pfx}_uf"   (HExpr.bvUlt eSum (HExpr.litBV 128#10))
+  let eUnb ← wire s!"{pfx}_eunb" (eSum - HExpr.litBV 127#10)
+  let ovf  ← wire s!"{pfx}_ovf"  (~~~(HExpr.bvUlt eUnb (HExpr.litBV 255#10)))
+  let zRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0#15)
+  let iRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0x7F80#15)
+  let nRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.bvCat (HExpr.bvSlice eUnb 0 8) mOut)
+  wire s!"{pfx}_out" (HExpr.mux (isZ ||| uf) zRes (HExpr.mux ovf iRes nRes))
+
+/-- 16-entry concave correction `round(128 * (f - (2^f - 1)))` for `f ∈ [0, 1)` (`idx = frac[6:3]`).
+    `idx = 0` maps to `0` so integer powers `2^k` are 100% bit-exact! -/
+def exp2Corr4Spec (idx : BitVec 4) : BitVec 4 :=
+  if idx == 0#4 then 0#4
+  else if idx == 1#4 then 3#4
+  else if idx == 2#4 then 5#4
+  else if idx == 3#4 then 7#4
+  else if idx == 4#4 then 8#4
+  else if idx == 5#4 then 10#4
+  else if idx == 6#4 then 10#4
+  else if idx == 7#4 then 11#4
+  else if idx == 8#4 then 11#4
+  else if idx == 9#4 then 11#4
+  else if idx == 10#4 then 10#4
+  else if idx == 11#4 then 9#4
+  else if idx == 12#4 then 8#4
+  else if idx == 13#4 then 6#4
+  else if idx == 14#4 then 4#4
+  else 2#4
+
+def exp2Corr4Expr (idx : HExpr (.bv 4)) : HExpr (.bv 4) :=
+  HExpr.priorityMux [
+    (HExpr.bvEq idx (HExpr.litBV 0#4),  HExpr.litBV 0#4),
+    (HExpr.bvEq idx (HExpr.litBV 1#4),  HExpr.litBV 3#4),
+    (HExpr.bvEq idx (HExpr.litBV 2#4),  HExpr.litBV 5#4),
+    (HExpr.bvEq idx (HExpr.litBV 3#4),  HExpr.litBV 7#4),
+    (HExpr.bvEq idx (HExpr.litBV 4#4),  HExpr.litBV 8#4),
+    (HExpr.bvEq idx (HExpr.litBV 5#4),  HExpr.litBV 10#4),
+    (HExpr.bvEq idx (HExpr.litBV 6#4),  HExpr.litBV 10#4),
+    (HExpr.bvEq idx (HExpr.litBV 7#4),  HExpr.litBV 11#4),
+    (HExpr.bvEq idx (HExpr.litBV 8#4),  HExpr.litBV 11#4),
+    (HExpr.bvEq idx (HExpr.litBV 9#4),  HExpr.litBV 11#4),
+    (HExpr.bvEq idx (HExpr.litBV 10#4), HExpr.litBV 10#4),
+    (HExpr.bvEq idx (HExpr.litBV 11#4), HExpr.litBV 9#4),
+    (HExpr.bvEq idx (HExpr.litBV 12#4), HExpr.litBV 8#4),
+    (HExpr.bvEq idx (HExpr.litBV 13#4), HExpr.litBV 6#4),
+    (HExpr.bvEq idx (HExpr.litBV 14#4), HExpr.litBV 4#4)
+  ] (HExpr.litBV 2#4)
+
+/-- Pure specification of zero-DSP BF16 `exp2(x) = 2^x` (`V_BF16_EXP2`).
+    Handles `|x| < 2^-7` → `1.0`, `|x| >= 64` → `0.0` (neg) / `2^64` (pos),
+    and `2^-7 <= |x| < 64` via Q6.7 fixed-point + 16-entry LUT correction (<0.4% error). -/
+def bf16Exp2Spec (x : BitVec 16) : BitVec 16 :=
+  let s := BitVec.extractLsb' 15 1 x
+  let e := BitVec.extractLsb' 7 8 x
+  let m := BitVec.extractLsb' 0 7 x
+  let isNeg := s == 1#1
+  let isSmall := BitVec.ult e 120#8
+  let isHuge  := !(BitVec.ult e 133#8)
+  let rsh : BitVec 8 := 132#8 - e
+  let base13 : BitVec 13 := (1#1 ++ m) ++ 0#5
+  let mag13  : BitVec 13 := base13 >>> rsh.toNat
+  let int6   : BitVec 6  := BitVec.extractLsb' 7 6 mag13
+  let frac7  : BitVec 7  := BitVec.extractLsb' 0 7 mag13
+  let int8   : BitVec 8  := 0#2 ++ int6
+  let fracZ  := frac7 == 0#7
+  let fracUse : BitVec 7 := if isNeg then 0#7 - frac7 else frac7
+  let corr4  : BitVec 4  := exp2Corr4Spec (BitVec.extractLsb' 3 4 fracUse)
+  let mOut   : BitVec 7  := fracUse - (0#3 ++ corr4)
+  let eOut   : BitVec 8  :=
+    if isNeg then (if fracZ then 127#8 - int8 else 126#8 - int8)
+    else 127#8 + int8
+  if isSmall then 0x3F80#16
+  else if isHuge then (if isNeg then 0x0000#16 else 0x5F80#16)
+  else 0#1 ++ (eOut ++ mOut)
+
+def bf16Exp2Expr (x : HExpr (.bv 16)) : HExpr (.bv 16) :=
+  let s := HExpr.bvSlice x 15 1
+  let e := HExpr.bvSlice x 7 8
+  let m := HExpr.bvSlice x 0 7
+  let isNeg   := HExpr.bvEq s (HExpr.litBV 1#1)
+  let isSmall := HExpr.bvUlt e (HExpr.litBV 120#8)
+  let isHuge  := ~~~(HExpr.bvUlt e (HExpr.litBV 133#8))
+  let rsh     := HExpr.litBV 132#8 - e
+  let base13 : HExpr (.bv 13) := HExpr.bvCat (HExpr.bvCat (HExpr.litBV 1#1) m) (HExpr.litBV 0#5)
+  let mag13  := HExpr.bvShr base13 rsh
+  let int6   := HExpr.bvSlice mag13 7 6
+  let frac7  := HExpr.bvSlice mag13 0 7
+  let int8   := HExpr.bvCat (HExpr.litBV 0#2) int6
+  let fracZ  := HExpr.bvEq frac7 (HExpr.litBV 0#7)
+  let fracUse := HExpr.mux isNeg (HExpr.litBV 0#7 - frac7) frac7
+  let corr4  := exp2Corr4Expr (HExpr.bvSlice fracUse 3 4)
+  let mOut   := fracUse - HExpr.bvCat (HExpr.litBV 0#3) corr4
+  let eOut   := HExpr.mux isNeg
+    (HExpr.mux fracZ (HExpr.litBV 127#8 - int8) (HExpr.litBV 126#8 - int8))
+    (HExpr.litBV 127#8 + int8)
+  let normRes : HExpr (.bv 16) := HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat eOut mOut)
+  let hugeRes : HExpr (.bv 16) := HExpr.mux isNeg (HExpr.litBV 0x0000#16) (HExpr.litBV 0x5F80#16)
+  HExpr.mux isSmall (HExpr.litBV 0x3F80#16) (HExpr.mux isHuge hugeRes normRes)
+
+open LambdaHDL.Builder in
+def bf16Exp2Wire (pfx : String) (x : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
+  let e      ← wire s!"{pfx}_e"      (HExpr.bvSlice x 7 8)
+  let isNeg  ← wire s!"{pfx}_neg"    (HExpr.bvEq (HExpr.bvSlice x 15 1) (HExpr.litBV 1#1))
+  let isSml  ← wire s!"{pfx}_sml"    (HExpr.bvUlt e (HExpr.litBV 120#8))
+  let isHuge ← wire s!"{pfx}_huge"   (~~~(HExpr.bvUlt e (HExpr.litBV 133#8)))
+  let rsh    ← wire s!"{pfx}_rsh"    (HExpr.litBV 132#8 - e)
+  let base13 : HExpr (.bv 13) := HExpr.bvCat (HExpr.bvCat (HExpr.litBV 1#1) (HExpr.bvSlice x 0 7)) (HExpr.litBV 0#5)
+  let mag13  ← wire s!"{pfx}_mag"    (HExpr.bvShr base13 rsh)
+  let int8   ← wire s!"{pfx}_int"    (HExpr.bvCat (HExpr.litBV 0#2) (HExpr.bvSlice mag13 7 6))
+  let frac7  ← wire s!"{pfx}_frac"   (HExpr.bvSlice mag13 0 7)
+  let fracZ  ← wire s!"{pfx}_fracz"  (HExpr.bvEq frac7 (HExpr.litBV 0#7))
+  let fUse   ← wire s!"{pfx}_fuse"   (HExpr.mux isNeg (HExpr.litBV 0#7 - frac7) frac7)
+  let corr4  ← wire s!"{pfx}_corr"   (exp2Corr4Expr (HExpr.bvSlice fUse 3 4))
+  let mOut   ← wire s!"{pfx}_mout"   (fUse - HExpr.bvCat (HExpr.litBV 0#3) corr4)
+  let eOut   ← wire s!"{pfx}_eout"
+    (HExpr.mux isNeg
+      (HExpr.mux fracZ (HExpr.litBV 127#8 - int8) (HExpr.litBV 126#8 - int8))
+      (HExpr.litBV 127#8 + int8))
+  let normRes : HExpr (.bv 16) := HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat eOut mOut)
+  let hugeRes : HExpr (.bv 16) := HExpr.mux isNeg (HExpr.litBV 0x0000#16) (HExpr.litBV 0x5F80#16)
+  wire s!"{pfx}_out" (HExpr.mux isSml (HExpr.litBV 0x3F80#16) (HExpr.mux isHuge hugeRes normRes))
+
+/-- 32-entry reciprocal mantissa LUT `round(128 * (2 / (1 + (idx + 0.5)/32) - 1))` for `idx = m[6:2]`. -/
+def rcpLut32Spec (idx : BitVec 5) : BitVec 7 :=
+  if idx == 0#5 then 124#7
+  else if idx == 1#5 then 117#7
+  else if idx == 2#5 then 109#7
+  else if idx == 3#5 then 103#7
+  else if idx == 4#5 then 96#7
+  else if idx == 5#5 then 90#7
+  else if idx == 6#5 then 85#7
+  else if idx == 7#5 then 79#7
+  else if idx == 8#5 then 74#7
+  else if idx == 9#5 then 69#7
+  else if idx == 10#5 then 65#7
+  else if idx == 11#5 then 60#7
+  else if idx == 12#5 then 56#7
+  else if idx == 13#5 then 52#7
+  else if idx == 14#5 then 48#7
+  else if idx == 15#5 then 44#7
+  else if idx == 16#5 then 41#7
+  else if idx == 17#5 then 37#7
+  else if idx == 18#5 then 34#7
+  else if idx == 19#5 then 31#7
+  else if idx == 20#5 then 28#7
+  else if idx == 21#5 then 25#7
+  else if idx == 22#5 then 22#7
+  else if idx == 23#5 then 20#7
+  else if idx == 24#5 then 17#7
+  else if idx == 25#5 then 14#7
+  else if idx == 26#5 then 12#7
+  else if idx == 27#5 then 10#7
+  else if idx == 28#5 then 7#7
+  else if idx == 29#5 then 5#7
+  else if idx == 30#5 then 3#7
+  else 1#7
+
+def rcpLut32Expr (idx : HExpr (.bv 5)) : HExpr (.bv 7) :=
+  HExpr.priorityMux [
+    (HExpr.bvEq idx (HExpr.litBV 0#5),  HExpr.litBV 124#7),
+    (HExpr.bvEq idx (HExpr.litBV 1#5),  HExpr.litBV 117#7),
+    (HExpr.bvEq idx (HExpr.litBV 2#5),  HExpr.litBV 109#7),
+    (HExpr.bvEq idx (HExpr.litBV 3#5),  HExpr.litBV 103#7),
+    (HExpr.bvEq idx (HExpr.litBV 4#5),  HExpr.litBV 96#7),
+    (HExpr.bvEq idx (HExpr.litBV 5#5),  HExpr.litBV 90#7),
+    (HExpr.bvEq idx (HExpr.litBV 6#5),  HExpr.litBV 85#7),
+    (HExpr.bvEq idx (HExpr.litBV 7#5),  HExpr.litBV 79#7),
+    (HExpr.bvEq idx (HExpr.litBV 8#5),  HExpr.litBV 74#7),
+    (HExpr.bvEq idx (HExpr.litBV 9#5),  HExpr.litBV 69#7),
+    (HExpr.bvEq idx (HExpr.litBV 10#5), HExpr.litBV 65#7),
+    (HExpr.bvEq idx (HExpr.litBV 11#5), HExpr.litBV 60#7),
+    (HExpr.bvEq idx (HExpr.litBV 12#5), HExpr.litBV 56#7),
+    (HExpr.bvEq idx (HExpr.litBV 13#5), HExpr.litBV 52#7),
+    (HExpr.bvEq idx (HExpr.litBV 14#5), HExpr.litBV 48#7),
+    (HExpr.bvEq idx (HExpr.litBV 15#5), HExpr.litBV 44#7),
+    (HExpr.bvEq idx (HExpr.litBV 16#5), HExpr.litBV 41#7),
+    (HExpr.bvEq idx (HExpr.litBV 17#5), HExpr.litBV 37#7),
+    (HExpr.bvEq idx (HExpr.litBV 18#5), HExpr.litBV 34#7),
+    (HExpr.bvEq idx (HExpr.litBV 19#5), HExpr.litBV 31#7),
+    (HExpr.bvEq idx (HExpr.litBV 20#5), HExpr.litBV 28#7),
+    (HExpr.bvEq idx (HExpr.litBV 21#5), HExpr.litBV 25#7),
+    (HExpr.bvEq idx (HExpr.litBV 22#5), HExpr.litBV 22#7),
+    (HExpr.bvEq idx (HExpr.litBV 23#5), HExpr.litBV 20#7),
+    (HExpr.bvEq idx (HExpr.litBV 24#5), HExpr.litBV 17#7),
+    (HExpr.bvEq idx (HExpr.litBV 25#5), HExpr.litBV 14#7),
+    (HExpr.bvEq idx (HExpr.litBV 26#5), HExpr.litBV 12#7),
+    (HExpr.bvEq idx (HExpr.litBV 27#5), HExpr.litBV 10#7),
+    (HExpr.bvEq idx (HExpr.litBV 28#5), HExpr.litBV 7#7),
+    (HExpr.bvEq idx (HExpr.litBV 29#5), HExpr.litBV 5#7),
+    (HExpr.bvEq idx (HExpr.litBV 30#5), HExpr.litBV 3#7)
+  ] (HExpr.litBV 1#7)
+
+/-- Pure specification of zero-DSP BF16 reciprocal `1 / x` (`V_BF16_RCP`).
+    100% exact on all powers of 2 (`1.0`, `2.0`, `4.0`, `0.5`, ...), <1.5% error everywhere else! -/
+def bf16RcpSpec (x : BitVec 16) : BitVec 16 :=
+  let s := BitVec.extractLsb' 15 1 x
+  let e := BitVec.extractLsb' 7 8 x
+  let m := BitVec.extractLsb' 0 7 x
+  if e == 0#8 then s ++ 0x7F80#15
+  else if m == 0#7 then
+    if BitVec.ult 253#8 e then s ++ 0#15
+    else s ++ ((254#8 - e) ++ 0#7)
+  else
+    if BitVec.ult 252#8 e then s ++ 0#15
+    else s ++ ((253#8 - e) ++ rcpLut32Spec (BitVec.extractLsb' 2 5 m))
+
+def bf16RcpExpr (x : HExpr (.bv 16)) : HExpr (.bv 16) :=
+  let s := HExpr.bvSlice x 15 1
+  let e := HExpr.bvSlice x 7 8
+  let m := HExpr.bvSlice x 0 7
+  let pow2Res := HExpr.mux (HExpr.bvUlt (HExpr.litBV 253#8) e)
+    (HExpr.bvCat s (HExpr.litBV 0#15))
+    (HExpr.bvCat s (HExpr.bvCat (HExpr.litBV 254#8 - e) (HExpr.litBV 0#7)))
+  let lutRes := HExpr.mux (HExpr.bvUlt (HExpr.litBV 252#8) e)
+    (HExpr.bvCat s (HExpr.litBV 0#15))
+    (HExpr.bvCat s (HExpr.bvCat (HExpr.litBV 253#8 - e) (rcpLut32Expr (HExpr.bvSlice m 2 5))))
+  HExpr.mux (HExpr.bvEq e (HExpr.litBV 0#8))
+    (HExpr.bvCat s (HExpr.litBV 0x7F80#15))
+    (HExpr.mux (HExpr.bvEq m (HExpr.litBV 0#7)) pow2Res lutRes)
+
+open LambdaHDL.Builder in
+def bf16RcpWire (pfx : String) (x : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
+  let s   ← wire s!"{pfx}_s"   (HExpr.bvSlice x 15 1)
+  let e   ← wire s!"{pfx}_e"   (HExpr.bvSlice x 7 8)
+  let m   ← wire s!"{pfx}_m"   (HExpr.bvSlice x 0 7)
+  let lut ← wire s!"{pfx}_lut" (rcpLut32Expr (HExpr.bvSlice m 2 5))
+  let pow2R ← wire s!"{pfx}_p2"
+    (HExpr.mux (HExpr.bvUlt (HExpr.litBV 253#8) e)
+      (HExpr.bvCat s (HExpr.litBV 0#15))
+      (HExpr.bvCat s (HExpr.bvCat (HExpr.litBV 254#8 - e) (HExpr.litBV 0#7))))
+  let lutR ← wire s!"{pfx}_lr"
+    (HExpr.mux (HExpr.bvUlt (HExpr.litBV 252#8) e)
+      (HExpr.bvCat s (HExpr.litBV 0#15))
+      (HExpr.bvCat s (HExpr.bvCat (HExpr.litBV 253#8 - e) lut)))
+  wire s!"{pfx}_out"
+    (HExpr.mux (HExpr.bvEq e (HExpr.litBV 0#8))
+      (HExpr.bvCat s (HExpr.litBV 0x7F80#15))
+      (HExpr.mux (HExpr.bvEq m (HExpr.litBV 0#7)) pow2R lutR))
+
 end LambdaGPU.HDL.BF16

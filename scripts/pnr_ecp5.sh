@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "========================================================================"
-echo "  λ-GPU v2.3 Real Post-Route FPGA Place-and-Route Timing (Lattice ECP5)"
+echo "  λ-GPU v2.4 Real Post-Route FPGA Place-and-Route Timing (Lattice ECP5)"
 echo "  Yosys synth_ecp5 + nextpnr-ecp5 --85k --package CABGA381 --speed 8"
 echo "========================================================================"
 

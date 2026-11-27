@@ -112,6 +112,36 @@ def v_cmp_eq (predReg : Nat) (a b : BitVec 8) : InstrWord :=
 def v_shfl_xor (dst : Nat) (src laneXor : BitVec 8) : InstrWord :=
   { pred := Pred.exec, opcode := Op.V_SHFL, dst := BitVec.ofNat 7 dst, src0 := src, src1 := laneXor, imm16 := 0#16 }
 
+def v_bf16_relu (dst : Nat) (a : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_RELU, dst := BitVec.ofNat 7 dst, src0 := a }
+
+def v_bf16_max (dst : Nat) (a b : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_MAX, dst := BitVec.ofNat 7 dst, src0 := a, src1 := b }
+
+def v_fp32_to_bf16 (dst : Nat) (a : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_FP32_TO_BF16, dst := BitVec.ofNat 7 dst, src0 := a }
+
+def v_bf16_to_fp32 (dst : Nat) (a : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_TO_FP32, dst := BitVec.ofNat 7 dst, src0 := a }
+
+def v_fp32_max (dst : Nat) (a b : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_FP32_MAX, dst := BitVec.ofNat 7 dst, src0 := a, src1 := b }
+
+def v_bf16_exp2 (dst : Nat) (a : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_EXP2, dst := BitVec.ofNat 7 dst, src0 := a }
+
+def v_bf16_rcp (dst : Nat) (a : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_RCP, dst := BitVec.ofNat 7 dst, src0 := a }
+
+def v_bf16_add (dst : Nat) (a b : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_ADD, dst := BitVec.ofNat 7 dst, src0 := a, src1 := b }
+
+def v_bf16_sub (dst : Nat) (a b : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_SUB, dst := BitVec.ofNat 7 dst, src0 := a, src1 := b }
+
+def v_bf16_mul (dst : Nat) (a b : BitVec 8) (pred := Pred.exec) (waitMask := 0#4) : InstrWord :=
+  { waitMask, pred, opcode := Op.V_BF16_MUL, dst := BitVec.ofNat 7 dst, src0 := a, src1 := b }
+
 -- Indexed Global & Shared Memory instructions
 def ldg (dst : Nat) (base idx : BitVec 8) (off : Int := 0) (bar : BitVec 2 := 0#2) (waitMask := 0#4) : InstrWord :=
   { waitMask, depBar := bar, pred := Pred.exec, opcode := Op.LDG,

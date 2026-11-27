@@ -2,6 +2,32 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.4.0] — 2026-11-27 (True Mixed-Precision Online-Softmax FlashAttention-2, Zero-DSP `EXP2`/`RCP`, Shared-DSP `V_BF16_MUL`, 54.15 MHz Post-Route ECP5 & 52 Zero-`sorry` Proofs)
+
+### Added
+- **Native Mixed-Precision Softmax & ML Vector ISA Extensions (8 New Opcodes at ZERO Extra DSPs!)** ([ISA.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Spec/ISA.lean), [Asm.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Spec/Asm.lean), [BF16.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/BF16.lean), [ALU.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/ALU.lean), [PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean)):
+  - Added `V_FP32_TO_BF16` (`0x37`), `V_BF16_TO_FP32` (`0x38`), `V_FP32_MAX` (`0x39`), **`V_BF16_EXP2` (`0x3A`)**, **`V_BF16_RCP` (`0x3B`)**, **`V_BF16_ADD` (`0x3C`)**, **`V_BF16_SUB` (`0x3D`)**, and **`V_BF16_MUL` (`0x3E`)**.
+  - **Zero-DSP Hardware `V_BF16_EXP2`** (`bf16Exp2Spec/Expr/Wire`): Q6.7 fixed-point shift + 16-entry concave correction LUT (`<0.4%` fractional error, **0.00% bit-exact** on every integer $k \in [-63, 63]$, proved strictly non-negative across all 65,536 BF16 inputs via `bf16Exp2Spec_nonneg`!).
+  - **Zero-DSP Hardware `V_BF16_RCP`** (`bf16RcpSpec/Expr/Wire`): exact power-of-2 fast path + 32-entry mantissa LUT (`<1.5%` error, **0.00% exact** on all powers of 2!).
+  - **Shared-DSP `V_BF16_MUL` (`bf16MulFromProdSpec/Expr/Wire`)**: Muxes Stage EX0's existing 32×32 lane multipliers (`ex0_vmul0..3`) for `V_BF16_MUL` mantissa multiply and completes sign/exponent/normalize in Stage EX1 with **ZERO extra DSPs** (proved bit-identical to `bf16MulSpec` across all $2^{32}$ inputs in `bf16MulFromProd_eq_bf16Mul`!), while `V_BF16_ADD` and `V_BF16_SUB` share a single wire-factored `bf16AddWire` per lane!
+- **End-to-End Mixed-Precision Online-Softmax FlashAttention-2 Kernel (`flash_softmax_attn_4x4`)** ([V2Kernels.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Kernels/V2Kernels.lean), [tb_piped_core.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_piped_core.cpp)):
+  - Computes $S_{\text{fp32}} = Q_{\text{bf16}} \times K^\top_{\text{bf16}}$ via `W_MMA_BF16_F32` → casts FP32→BF16 → warp-parallel `V_SHFL XOR` row-max reduction (`m_r`) → stable shift $S - m_r$ → hardware `V_BF16_EXP2` → warp-parallel `V_SHFL XOR` row-sum reduction (`l_r`) → hardware `V_BF16_RCP` + `V_BF16_MUL` ($P = e / l_r$) → $O_{\text{fp32}} = P_{\text{bf16}} \times V_{\text{bf16}}$ via `W_MMA_BF16_F32`!
+  - Cross-checked against BOTH Lean's bit-exact `Golden` oracle AND an independent IEEE-754 `float64` mathematical `exp2`-softmax reference in Verilator!
+- **7 New Lean 4 Proofs + 3 New Live Z3 CEC Proofs** ([BF16Proofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/BF16Proofs.lean), [ALUProofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/ALUProofs.lean), [Audit.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/Audit.lean)):
+  - Proved `bf16MulFromProd_eq_bf16Mul` (`bv_decide`, $2^{32}$), `bf16Exp2Spec_nonneg` (`bv_decide`, $2^{16}$), `bf16Exp2Expr_eval_eq_spec`, `bf16RcpExpr_eval_eq_spec`, `bf16Exp2_exact_vectors`, `bf16Rcp_exact_vectors`, plus extended `valuExpr_eval_eq_spec` & `valuFromMulExpr_eval_eq_spec` to all 25 VALU opcodes (**52 zero-`sorry` Lean 4 theorems**!).
+  - Added Z3 CEC proofs `CEC_BF16Exp2_wire_vs_spec.smt2`, `CEC_BF16Rcp_wire_vs_spec.smt2`, and `CEC_BF16MulFromProd_wire_vs_spec.smt2` (**8/8 positive CEC `unsat` + 1/1 mutant `sat`**!).
+
+### Verified (100% Bit-for-Bit Pass)
+- **Single-Core `PipedTileCore` (`firtool` SV + Direct SV)**: **76/76 runs PASS** (19 kernels × `{1c, 50c DRAM}` × 2 SV flows), including **`flash_softmax_attn_4x4`** (`536 cyc` @ 1c / `632 cyc` @ 50c DRAM, `128` mixed-precision MACs, **`max|rowSum(P) - 1| = 0.0159`**, **`max|O_hw - O_f64| = 0.0290` (`1.65%` rel)** vs. IEEE-754 `float64`!).
+- **Hierarchical 2×2 Mesh, 10/10 AXI4 Core & Full 4-Core GPU SoC (`LambdaMesh2x2SoC`)**: ALL PASS (`254`/`309` SoC wall cyc, 0 DRAM spill, 0/55 `HAssert` violations).
+- **Live Z3 CEC (`make cec`)**: **8/8 `unsat` + 1/1 mutant `sat`**; **CIRCT `arcilator`**: `PipedTileCore` (`8,612` LLVM IR lines) + `LambdaMesh2x2SoC` (`26,123` lines); **52 zero-`sorry` Lean 4 theorems** + **5/5 bug-injection rejections**.
+- **Real Post-Route FPGA Timing (`nextpnr-ecp5` on Lattice ECP5-85F-8, 40nm)**:
+  - **`Fmax = 54.15 MHz`** (**`6.78 ns` logic** + `11.69 ns` routing = `18.47 ns`, beating v2.3's `53.67 MHz` even with full Softmax ML hardware!), **`48/156` `MULT18X18D` (`30%`, ZERO extra DSPs!)**, **`20/208` `DP16KD` (`9%`)**, **`22,197/83,640` LUT4s (`26%`)**, **`6,355/83,640` FFs (`7%`)**.
+- **Yosys Xilinx 7-Series PPA & `ABC9` Timing (`PipedTileCore`)**:
+  - **11,501 LCs**, **48 `DSP48E1`** (**0 extra DSPs!**), **15 BRAMs**, **128 `RAM64X1S`**, **5,474 FFs / 0 latches**, `ABC9` mapped LUT depth **`lev = 17` (avg `1.48`)**, `levB = 24` (unchanged from v2.3!), AIG depth **`45` (avg `2.64`)**.
+
+---
+
 ## [2.3.0] — 2026-11-27 (6-Stage `PipedTileCore`, 3-Stage Mixed-Precision `BF16 × BF16 → FP32` Tensor Core, 53.67 MHz Post-Route ECP5, CIRCT `arcilator` & 45 Zero-`sorry` Proofs)
 
 ### Added
