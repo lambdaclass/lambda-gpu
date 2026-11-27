@@ -5,6 +5,7 @@ import LambdaGPU.Spec.Asm
 import LambdaGPU.Spec.Golden
 import LambdaGPU.HDL.PipedTileCore
 import LambdaGPU.HDL.Mesh2x2
+import LambdaGPU.HDL.CoreAXI4
 import LambdaGPU.Kernels.Basic
 import LambdaGPU.Kernels.Phase2
 import LambdaGPU.Kernels.V2Kernels
@@ -232,7 +233,7 @@ def main : IO Unit := do
   let outDir : System.FilePath := "gen"
   IO.FS.createDirAll outDir
 
-  let designs : List HDesign := [pipedTileCoreDesign, lambdaMesh2x2Design]
+  let designs : List HDesign := [pipedTileCoreDesign, lambdaMesh2x2Design, lambdaGPUCoreAXI4Design]
   for d in designs do
     -- Static well-formedness, type safety, port ABI & combinational acyclicity check!
     match LambdaHDL.Check.checkDesign d with

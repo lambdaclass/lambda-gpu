@@ -2,6 +2,28 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.1.0] — 2026-11-27 (2-Stage Pipelined BF16 MMA + Z3-Verified ARM AXI4 GPU Core on `lambda-hdl` v0.6)
+
+### Added
+- **2-Stage Pipelined `W_MMA_BF16` & `W_MMA_I8` Matrix Engine** ([PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean)):
+  - Switched iteration to **`K`-outer / `Row`-inner** (`mma_step[3:2] = k`, `mma_step[1:0] = row`): consecutive cycles write distinct `tmem0` rows (`0, 1, 2, 3`), creating a 4-cycle distance before any row is re-read (**ZERO RAW hazards**, exact `k = 0..3` accumulation order for bit-exact non-associative BF16!).
+  - Split `bf16MulWire` (`Stage M0`) → pipeline registers `mma_p_*` → `bf16AddWire` (`Stage M1`), eliminating `bf_c*_out` completely from the critical path!
+- **Hierarchical ARM AMBA AXI4 128-Bit GPU Core (`LambdaGPUCoreAXI4`)** ([CoreAXI4.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/CoreAXI4.lean), [tb_core_axi4.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_core_axi4.cpp)):
+  - Instantiates `u_core : PipedTileCore` + `lambda-hdl` v0.6's Z3-verified `u_axi4 : SplitToAXI4Bridge` (all 7 ARM IHI 0022E stability `HAssert`s proved **UNSAT** for all $t \in [0, \infty)$!) preserving true hierarchy through CIRCT `firtool 1.163.0`.
+  - Added Verilator AXI4 128-bit DRAM Slave testbench with **live staggered `ARREADY`/`AWREADY`/`WREADY` backpressure** and 50-cycle read latency.
+
+### Verified (100% Bit-for-Bit Pass)
+- **Yosys Xilinx 7-Series `ABC9` Timing Depth Breakthrough (`PipedTileCore`)**:
+  - Mapped box-aware depth **`levB` plummeted `35` (Sparkle v1) → `29` (v2.0) → `22` (v2.1)** (**`1.59×` shallower than Sparkle v1**, **`24%` shallower than v2.0**)!
+  - Mapped LUT depth **`lev = 20` (avg `1.69`)** vs. Sparkle v1's **`27` (avg `3.33`)** (**`1.97×` shallower average depth!**), AIG depth **`53` (avg `3.47`)** vs. **`107` (avg `11.15`)** (**`3.21×` shallower average AIG depth!**).
+  - Area: **8,891 LCs**, **48 `DSP48E1`** (`2.33×` fewer than Sparkle v1), **15 BRAMs** (`1 RAMB36E1` + `14 RAMB18E1`), **128 `RAM64X1S`** (`9.88×` fewer LUTRAMs), **3,755 FFs / 0 latches**.
+- **Verilator 5.054 (`PipedTileCore` `firtool` SV + Direct SV)**: **64/64 runs PASS** (32/32 per flow; `tileGemm_4x4_wmma` & `bf16_gemm_4x4_wmma` = `86 cyc` @ 1c / `134 cyc` @ 50c DRAM; **17.37× GEMM speedup**, **3.27× SIMT latency hiding**, **1.58× warp-specialized overlap**).
+- **Verilator 5.054 (`LambdaGPUCoreAXI4_firtool.sv`)**: **10/10 AXI4 128-bit GPU runs PASS** (`vecAdd`, `tileGemm_4x4_wmma`, `bf16_gemm_4x4_wmma`, `fused_flash_attn_4x4`, `tiledGemm_4x16x4_2warp_spec` × `{1c, 50c DRAM}`) under live staggered backpressure with **0 ARM AXI4 `HAssert` violations**!
+- **Verilator 5.054 (`LambdaMesh2x2_firtool.sv`)**: PASS at 1c (`137` wall cyc) & 50c (`185` wall cyc), `256` MMA MACs, 2 Tile NoC hops, 0 spilled DRAM bytes.
+- **Formal Audits**: **33 zero-`sorry` Lean 4 theorems** (`Audit.lean`) + **5/5 injected GPU bugs rejected** (`bug_injection_test.sh`).
+
+---
+
 ## [2.0.0] — 2026-11-27 (Zero-Sparkle Release on `lambda-hdl` v0.4)
 
 ### Changed

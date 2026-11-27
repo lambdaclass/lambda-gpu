@@ -197,10 +197,24 @@ private def declRegsC : ModuleM Unit := do
   let _ ← regVec "tmem0" 16 (.bv 32)
   let _ ← reg (ty := .bit) "mma_busy" false
   let _ ← reg (ty := .bit) "mma_is_bf16" false
-  let _ ← reg (ty := .bv 4) "mma_step" 0#4  -- [3:2]=row (0..3), [1:0]=k (0..3)
+  let _ ← reg (ty := .bv 4) "mma_step" 0#4  -- [3:2]=k (0..3), [1:0]=row (0..3) -> 4-cycle row distance, ZERO RAW hazard!
   let _ ← reg (ty := .bit) "mma_slot_a" false
   let _ ← reg (ty := .bit) "mma_slot_b" false
   let _ ← reg (ty := .bv 2) "mma_bar" 1#2
+  -- Stage M1 pipeline registers (splits bf16Mul -> bf16Add critical path cleanly in half!)
+  let _ ← reg (ty := .bit) "mma_p_valid" false
+  let _ ← reg (ty := .bit) "mma_p_done" false
+  let _ ← reg (ty := .bv 2) "mma_p_row" 0#2
+  let _ ← reg (ty := .bit) "mma_p_is_bf" false
+  let _ ← reg (ty := .bv 2) "mma_p_bar" 1#2
+  let _ ← reg (ty := .bv 32) "mma_p_i0" 0#32
+  let _ ← reg (ty := .bv 32) "mma_p_i1" 0#32
+  let _ ← reg (ty := .bv 32) "mma_p_i2" 0#32
+  let _ ← reg (ty := .bv 32) "mma_p_i3" 0#32
+  let _ ← reg (ty := .bv 16) "mma_p_bf0" 0#16
+  let _ ← reg (ty := .bv 16) "mma_p_bf1" 0#16
+  let _ ← reg (ty := .bv 16) "mma_p_bf2" 0#16
+  let _ ← reg (ty := .bv 16) "mma_p_bf3" 0#16
   let _ ← reg (ty := .bit) "noc_tx_busy" false
   let _ ← reg (ty := .bv 2) "noc_tx_dst_core_r" 0#2
   let _ ← reg (ty := .bit) "noc_tx_dst_q_r" false
@@ -279,9 +293,10 @@ private def declStage01 : ModuleM Unit := do
   let dIsSend := dOp === .litBV Op.TILE_SEND
   let dIsLsu  := (dOp === .litBV Op.LDG) ||| (dOp === .litBV Op.STG)
 
+  let mmaAnyBusy  ← wire "mma_any_busy"   (bitRef "mma_busy" ||| bitRef "mma_p_valid")
   let dmaBlocked  ← wire "d_dma_blocked"  (dIsDma &&& (bitRef "dma_busy" ||| s2IsDma ||| bitRef "lsu_busy" ||| s2IsLsu ||| .mux (bvBit dDst 0) q1Full q0Full))
-  let mmaBlocked  ← wire "d_mma_blocked"  (dIsMma &&& (bitRef "mma_busy" ||| s2IsMma ||| q0Empty ||| q1Empty))
-  let tmemBlocked ← wire "d_tmem_blocked" ((dIsTClr ||| dIsTMov ||| dIsSend) &&& (bitRef "mma_busy" ||| s2IsMma ||| bitRef "noc_tx_busy" ||| s2IsSend))
+  let mmaBlocked  ← wire "d_mma_blocked"  (dIsMma &&& (mmaAnyBusy ||| s2IsMma ||| q0Empty ||| q1Empty))
+  let tmemBlocked ← wire "d_tmem_blocked" ((dIsTClr ||| dIsTMov ||| dIsSend) &&& (mmaAnyBusy ||| s2IsMma ||| bitRef "noc_tx_busy" ||| s2IsSend))
   let lsuBlocked  ← wire "d_lsu_blocked"  (dIsLsu &&& (bitRef "lsu_busy" ||| s2IsLsu))
   let s1Hazard ← wire "s1_hazard" (barBlocked ||| dmaBlocked ||| mmaBlocked ||| tmemBlocked ||| lsuBlocked)
   let _ ← wire "s1_replay" (bitRef "s1_valid" &&& ~~~s3Stall &&& s1Hazard)
@@ -521,18 +536,21 @@ private def declEngines : ModuleM Unit := do
   let _ ← wire "ext_req_wmask_w" (.mux dmaReqV (.litBV 0#4) lsuCurWm)
   let _ ← wire "ext_req_w0_w"    lsuCurW0
 
-  -- Matrix Engine (K-pipelined: 16 cycles × 4 MACs/cycle = 64 MACs/tile, ZERO chained BF16 MACs -> ~4x higher Fmax & ~60 fewer DSPs!)
+  -- 2-Stage Pipelined Matrix Engine (K-outer / Row-inner: mma_step[3:2]=k, mma_step[1:0]=row)
+  -- Consecutive cycles write different rows (0,1,2,3) -> 4-cycle distance before same row re-read -> ZERO RAW hazard!
+  -- Stage M0: 4 parallel Multipliers (INT32 + BF16) -> pipeline regs `mma_p_*`
+  -- Stage M1: 4 parallel Accumulators (INT32 + BF16) -> `tmem0` (cuts BF16 critical path in HALF!)
   let q0Mem := vecRef 32 (.bv 32) "tq0_mem"
   let q1Mem := vecRef 32 (.bv 32) "tq1_mem"
   let tmemV := vecRef 16 (.bv 32) "tmem0"
   let q0Base : HExpr (.bv 5) := .mux (bitRef "mma_slot_a") (.litBV 16#5) (.litBV 0#5)
   let q1Base : HExpr (.bv 5) := .mux (bitRef "mma_slot_b") (.litBV 16#5) (.litBV 0#5)
   let mmaStep := bvRef 4 "mma_step"
-  let mmaRow  := HExpr.bvSlice mmaStep 2 2
-  let mmaK    := HExpr.bvSlice mmaStep 0 2
+  let mmaK    := HExpr.bvSlice mmaStep 2 2
+  let mmaRow  := HExpr.bvSlice mmaStep 0 2
 
-  -- Broadcast scalar A[row, k] and read row B[k, 0..3]
-  let aIdx5 : HExpr (.bv 5) := q0Base + HExpr.bvCat (.litBV 0#1) mmaStep
+  -- Stage M0: Broadcast scalar A[row, k] and read row B[k, 0..3], then multiply ONLY
+  let aIdx5 : HExpr (.bv 5) := q0Base + HExpr.bvCat (.litBV 0#1) (HExpr.bvCat mmaRow mmaK)
   let bBase5 : HExpr (.bv 5) := q1Base + HExpr.bvCat (.litBV 0#1) (HExpr.bvCat mmaK (.litBV 0#2))
   let aScalar ← wire "mma_a_sc" (.vecIdx (by omega) q0Mem aIdx5)
   let bC0 ← wire "mma_b_c0" (.vecIdx (by omega) q1Mem bBase5)
@@ -540,26 +558,35 @@ private def declEngines : ModuleM Unit := do
   let bC2 ← wire "mma_b_c2" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 2#5))
   let bC3 ← wire "mma_b_c3" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 3#5))
 
-  let tRow4 : HExpr (.bv 4) := HExpr.bvCat mmaRow (.litBV 0#2)
-  let acc0 ← wire "mma_acc0" (.vecIdx (by omega) tmemV tRow4)
-  let acc1 ← wire "mma_acc1" (.vecIdx (by omega) tmemV (tRow4 + .litBV 1#4))
-  let acc2 ← wire "mma_acc2" (.vecIdx (by omega) tmemV (tRow4 + .litBV 2#4))
-  let acc3 ← wire "mma_acc3" (.vecIdx (by omega) tmemV (tRow4 + .litBV 3#4))
+  let _ ← wire "mma_mul_i0" (aScalar * bC0)
+  let _ ← wire "mma_mul_i1" (aScalar * bC1)
+  let _ ← wire "mma_mul_i2" (aScalar * bC2)
+  let _ ← wire "mma_mul_i3" (aScalar * bC3)
 
-  -- 4 parallel INT32 MACs (single-cycle, shallow 1-MAC depth!)
-  let mmaI0 ← wire "mma_i0" (acc0 + aScalar * bC0)
-  let mmaI1 ← wire "mma_i1" (acc1 + aScalar * bC1)
-  let mmaI2 ← wire "mma_i2" (acc2 + aScalar * bC2)
-  let mmaI3 ← wire "mma_i3" (acc3 + aScalar * bC3)
-
-  -- 4 parallel native BF16 MACs (single-stage, ZERO chained BF16 adders -> ~4x shallower critical path!)
   let a16 := HExpr.bvSlice aScalar 0 16
-  let bf0 ← bf16MacWire "bf_c0" a16 (HExpr.bvSlice bC0 0 16) (HExpr.bvSlice acc0 0 16)
-  let bf1 ← bf16MacWire "bf_c1" a16 (HExpr.bvSlice bC1 0 16) (HExpr.bvSlice acc1 0 16)
-  let bf2 ← bf16MacWire "bf_c2" a16 (HExpr.bvSlice bC2 0 16) (HExpr.bvSlice acc2 0 16)
-  let bf3 ← bf16MacWire "bf_c3" a16 (HExpr.bvSlice bC3 0 16) (HExpr.bvSlice acc3 0 16)
+  let _ ← bf16MulWire "bfm_c0" a16 (HExpr.bvSlice bC0 0 16)
+  let _ ← bf16MulWire "bfm_c1" a16 (HExpr.bvSlice bC1 0 16)
+  let _ ← bf16MulWire "bfm_c2" a16 (HExpr.bvSlice bC2 0 16)
+  let _ ← bf16MulWire "bfm_c3" a16 (HExpr.bvSlice bC3 0 16)
 
-  let isBf := bitRef "mma_is_bf16"
+  -- Stage M1: Read tmem0[mma_p_row, 0..3] and accumulate ONLY (cuts bf16Mul -> bf16Add path!)
+  let pRow4 : HExpr (.bv 4) := HExpr.bvCat (bvRef 2 "mma_p_row") (.litBV 0#2)
+  let acc0 ← wire "mma_acc0" (.vecIdx (by omega) tmemV pRow4)
+  let acc1 ← wire "mma_acc1" (.vecIdx (by omega) tmemV (pRow4 + .litBV 1#4))
+  let acc2 ← wire "mma_acc2" (.vecIdx (by omega) tmemV (pRow4 + .litBV 2#4))
+  let acc3 ← wire "mma_acc3" (.vecIdx (by omega) tmemV (pRow4 + .litBV 3#4))
+
+  let mmaI0 ← wire "mma_i0" (acc0 + bvRef 32 "mma_p_i0")
+  let mmaI1 ← wire "mma_i1" (acc1 + bvRef 32 "mma_p_i1")
+  let mmaI2 ← wire "mma_i2" (acc2 + bvRef 32 "mma_p_i2")
+  let mmaI3 ← wire "mma_i3" (acc3 + bvRef 32 "mma_p_i3")
+
+  let bf0 ← bf16AddWire "bfa_c0" (bvRef 16 "mma_p_bf0") (HExpr.bvSlice acc0 0 16)
+  let bf1 ← bf16AddWire "bfa_c1" (bvRef 16 "mma_p_bf1") (HExpr.bvSlice acc1 0 16)
+  let bf2 ← bf16AddWire "bfa_c2" (bvRef 16 "mma_p_bf2") (HExpr.bvSlice acc2 0 16)
+  let bf3 ← bf16AddWire "bfa_c3" (bvRef 16 "mma_p_bf3") (HExpr.bvSlice acc3 0 16)
+
+  let isBf := bitRef "mma_p_is_bf"
   let _ ← wire "mma_res0" (.mux isBf (HExpr.bvZext bf0 32) mmaI0)
   let _ ← wire "mma_res1" (.mux isBf (HExpr.bvZext bf1 32) mmaI1)
   let _ ← wire "mma_res2" (.mux isBf (HExpr.bvZext bf2 32) mmaI2)
@@ -786,11 +813,12 @@ private def declRulesEngines : ModuleM Unit := do
     assignElem (by omega) q1Mem (nocQ1Base + .litBV 2#5) (bvRef 32 "noc_rx_d2")
     assignElem (by omega) q1Mem (nocQ1Base + .litBV 3#5) (bvRef 32 "noc_rx_d3")
 
-  -- Matrix Engine (W_MMA_I8 + W_MMA_BF16, 16-step K-pipelined) + T_CLEAR + TQUEUE Q0/Q1 ctrl
+  -- 2-Stage Pipelined Matrix Engine (W_MMA_I8 + W_MMA_BF16: M0 multiply -> M1 accumulate) + T_CLEAR + TQUEUE Q0/Q1 ctrl
   let tmem : VecRegRef 16 (.bv 32) := ⟨"tmem0"⟩
   let launchMma ← wire "launch_mma" (s2Fire &&& ((s2O === .litBV Op.W_MMA_I8) ||| (s2O === .litBV Op.W_MMA_BF16)))
-  let mmaStepR  := bvRef 4 "mma_step"
-  let mmaDone   ← wire "mma_done"   (bitRef "mma_busy" &&& (mmaStepR === .litBV 15#4))
+  let mmaStepR     := bvRef 4 "mma_step"
+  let mmaIssueLast ← wire "mma_issue_last" (bitRef "mma_busy" &&& (mmaStepR === .litBV 15#4))
+  let mmaDone      ← wire "mma_done"       (bitRef "mma_p_valid" &&& bitRef "mma_p_done")
   whenRule "rule_tclear" (s2Fire &&& (s2O === .litBV Op.T_CLEAR)) do
     assignVec tmem (.vecLit fun _ => .litBV 0#32)
   whenRule "rule_mma_launch" launchMma do
@@ -800,14 +828,29 @@ private def declRulesEngines : ModuleM Unit := do
     assign (⟨"mma_slot_a"⟩ : RegRef .bit) (bitRef "tq0_head")
     assign (⟨"mma_slot_b"⟩ : RegRef .bit) (bitRef "tq1_head")
     assign (⟨"mma_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "s2_depbar")
-  let tRow4 : HExpr (.bv 4) := HExpr.bvCat (HExpr.bvSlice mmaStepR 2 2) (.litBV 0#2)
-  whenRule "rule_mma_step" (bitRef "mma_busy") do
-    assignElem (by omega) tmem tRow4 (bvRef 32 "mma_res0")
-    assignElem (by omega) tmem (tRow4 + .litBV 1#4) (bvRef 32 "mma_res1")
-    assignElem (by omega) tmem (tRow4 + .litBV 2#4) (bvRef 32 "mma_res2")
-    assignElem (by omega) tmem (tRow4 + .litBV 3#4) (bvRef 32 "mma_res3")
+  whenRule "rule_mma_m0_ctrl" (bitRef "mma_busy") do
     assign (⟨"mma_step"⟩ : RegRef (.bv 4)) (mmaStepR + .litBV 1#4)
-    assign (⟨"mma_busy"⟩ : RegRef .bit) (~~~mmaDone)
+    assign (⟨"mma_busy"⟩ : RegRef .bit) (~~~mmaIssueLast)
+  whenRule "rule_mma_m0_pipe" (bitRef "mma_busy" ||| bitRef "mma_p_valid") do
+    assign (⟨"mma_p_valid"⟩ : RegRef .bit) (bitRef "mma_busy")
+    assign (⟨"mma_p_done"⟩ : RegRef .bit) mmaIssueLast
+    assign (⟨"mma_p_row"⟩ : RegRef (.bv 2)) (HExpr.bvSlice mmaStepR 0 2)
+    assign (⟨"mma_p_is_bf"⟩ : RegRef .bit) (bitRef "mma_is_bf16")
+    assign (⟨"mma_p_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_bar")
+    assign (⟨"mma_p_i0"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i0")
+    assign (⟨"mma_p_i1"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i1")
+    assign (⟨"mma_p_i2"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i2")
+    assign (⟨"mma_p_i3"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i3")
+    assign (⟨"mma_p_bf0"⟩ : RegRef (.bv 16)) (bvRef 16 "bfm_c0_out")
+    assign (⟨"mma_p_bf1"⟩ : RegRef (.bv 16)) (bvRef 16 "bfm_c1_out")
+    assign (⟨"mma_p_bf2"⟩ : RegRef (.bv 16)) (bvRef 16 "bfm_c2_out")
+    assign (⟨"mma_p_bf3"⟩ : RegRef (.bv 16)) (bvRef 16 "bfm_c3_out")
+  let pRow4 : HExpr (.bv 4) := HExpr.bvCat (bvRef 2 "mma_p_row") (.litBV 0#2)
+  whenRule "rule_mma_m1_wb" (bitRef "mma_p_valid") do
+    assignElem (by omega) tmem pRow4 (bvRef 32 "mma_res0")
+    assignElem (by omega) tmem (pRow4 + .litBV 1#4) (bvRef 32 "mma_res1")
+    assignElem (by omega) tmem (pRow4 + .litBV 2#4) (bvRef 32 "mma_res2")
+    assignElem (by omega) tmem (pRow4 + .litBV 3#4) (bvRef 32 "mma_res3")
   whenRule "rule_mma_perf" mmaDone do
     assign (⟨"perf_mma_ops"⟩ : RegRef (.bv 32)) (bvRef 32 "perf_mma_ops" + .litBV 64#32)
 
@@ -849,7 +892,7 @@ private def declRulesEngines : ModuleM Unit := do
     let incD := launchDma &&& (bvRef 2 "s2_depbar" === bLit)
     let incM := launchMma &&& (bvRef 2 "s2_depbar" === bLit)
     let decD := dmaRespLast &&& (dmaRespBar === bLit)
-    let decM := mmaDone &&& (bvRef 2 "mma_bar" === bLit)
+    let decM := mmaDone &&& (bvRef 2 "mma_p_bar" === bLit)
     let dP := (.mux incD (.litBV 1#4) (.litBV 0#4)) + (.mux incM (.litBV 1#4) (.litBV 0#4))
     let dM := (.mux decD (.litBV 1#4) (.litBV 0#4)) + (.mux decM (.litBV 1#4) (.litBV 0#4))
     whenRule s!"rule_sass_bar_{b.val}" (incD ||| incM ||| decD ||| decM) do
@@ -865,7 +908,7 @@ private def declAssertsAndOutputs : ModuleM Unit := do
   assertProp "q1_alloc_le_2" (HExpr.bvUle (bvRef 2 "tq1_alloc") (.litBV 2#2))
     "TQUEUE Q1 overflow"
 
-  output "done"             (bitRef "running" &&& bitRef "all_halted" &&& ~~~(bitRef "lsu_busy") &&& ~~~(bitRef "dma_busy") &&& ~~~(bitRef "mma_busy") &&& ~~~(bitRef "noc_tx_busy") &&& (bvRef 4 "ldg_pend_mask" === .litBV 0#4))
+  output "done"             (bitRef "running" &&& bitRef "all_halted" &&& ~~~(bitRef "lsu_busy") &&& ~~~(bitRef "dma_busy") &&& ~~~(bitRef "mma_busy") &&& ~~~(bitRef "mma_p_valid") &&& ~~~(bitRef "noc_tx_busy") &&& (bvRef 4 "ldg_pend_mask" === .litBV 0#4))
   output "perf_cycles_out"  (bvRef 32 "perf_cycles")
   output "perf_retired_out" (bvRef 32 "perf_retired")
   output "perf_mma_out"     (bvRef 32 "perf_mma_ops")
