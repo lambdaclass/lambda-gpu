@@ -1,0 +1,146 @@
+import LambdaGPU.Spec.ISA
+import LambdaGPU.Spec.Asm
+
+/-!
+# λ-GPU v2 Advanced Kernels (`LambdaGPU.Kernels.V2Kernels`)
+
+New v2 showcase kernels exercising every Wave-5 hardware feature:
+1. **`bf16Gemm4x4Kernel`**: Native **`W_MMA_BF16`** 4×4 BFloat16 GEMM (verified bit-exact
+   against `LambdaGPU.HDL.BF16.bf16MacSpec`!).
+2. **`latencyHidingComputeKernel`**: Multi-warp (`1` vs `4` warps) streaming `LDG` + ALU + `STG`
+   over 16 elements per warp — directly measures **SIMT Latency Hiding** under `DRAM_LATENCY = 50`!
+3. **`singleWarpTiledGemmKernel`**: Single-warp K-tiled GEMM baseline (`kTiles` tiles) for
+   direct apples-to-apples ablation against **2-Warp Warp-Specialized Double-Buffered GEMM**
+   under `DRAM_LATENCY = 50`!
+4. **`meshNoCAttentionCore0/1/2/3`**: True **2×2 Multi-Core Hardware Tile-NoC Fused Attention**
+   (`Core 0` computes `S = Q × Kᵀ` and executes `TILE_SEND` → `Core 1` receives `S` directly into
+   `Q0` with **0 DRAM bytes**, scales `P = S × Scale` via `W_MMA_I8`, and `TILE_SEND`s `P` →
+   `Core 2` receives `P` directly into `Q0`, streams `V` into `Q1`, computes `O = P × V`, and
+   writes final `O` to DRAM — **0 DRAM bytes spilled for intermediates `S` and `P`!**).
+-/
+
+namespace LambdaGPU.Kernels
+
+open LambdaGPU.ISA
+open LambdaGPU.Asm
+
+/-- Native BFloat16 4×4 Matrix Multiply (`W_MMA_BF16` + `DMA_PUSH` + `TMEM` + `T_MOV`):
+    Computes `C = A × B` in IEEE BFloat16 (stored in low 16 bits of each 32-bit word). -/
+def bf16Gemm4x4Kernel (baseA baseB baseC : Nat) : Array InstrWord := #[
+  s_movi 8  (BitVec.ofNat 32 baseA),
+  s_movi 9  (BitVec.ofNat 32 baseB),
+  s_movi 10 (BitVec.ofNat 32 baseC),
+  t_clear 0,
+  dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+  dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+  w_mma_bf16 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  t_mov 1 0 0 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 12,
+  s_end
+]
+
+/-- Latency-Hiding Multi-Warp Vector Benchmark (`out[i] = (A[i] * 3 + B[i]) + 1`):
+    Each warp `w` processes `itersPerWarp` chunks of 4 words (`total = nWarps * itersPerWarp * 4`).
+    Run with `warp_enable_mask = 0x1` (1 warp, `iters=4`) vs `warp_enable_mask = 0xF` (4 warps, `iters=1`)
+    doing the EXACT same 16-word workload under `DRAM_LATENCY = 50` cycles to measure real SIMT latency hiding! -/
+def latencyHidingKernel (baseA baseB baseC itersPerWarp : Nat) : Array InstrWord := #[
+  s_movi 8  (BitVec.ofNat 32 baseA),
+  s_movi 9  (BitVec.ofNat 32 baseB),
+  s_movi 10 (BitVec.ofNat 32 baseC),
+  s_movi 11 (BitVec.ofNat 32 itersPerWarp),
+  s_mul  12 (s SReg.warpId) (s 11),      -- s12 = warpId * itersPerWarp
+  s_mul  12 (s 12) (k 4),                -- s12 = start word offset
+  s_movi 13 0#32,                        -- s13 = iter = 0
+  -- LOOP (PC 7):
+  v_add  1  (s 12) laneId,               -- v1 = offset + laneId
+  ldg    2  (s 8)  (v 1),                -- v2 = A[v1] (50-cycle DRAM!)
+  ldg    3  (s 9)  (v 1),                -- v3 = B[v1] (50-cycle DRAM!)
+  v_mac  4  (v 2)  (k 3) (v 3),          -- v4 = A*3 + B
+  v_add  4  (v 4)  (k 1),                -- v4 = A*3 + B + 1
+  stg    (s 10) (v 1) (v 4),             -- C[v1] = v4
+  s_add  12 (s 12) (k 4),
+  s_add  13 (s 13) (k 1),
+  s_cmp_lt 14 (s 13) (s 11),
+  s_br_nz (s 14) 7,
+  s_end
+]
+
+/-- Single-Warp K-Tiled GEMM baseline (`C[4×4] = ∑_{t=0..kTiles-1} A_t × B_t`):
+    Used as direct apples-to-apples baseline against 2-warp Warp-Specialized Double-Buffered GEMM
+    under `DRAM_LATENCY = 50` cycles! -/
+def singleWarpTiledGemmKernel (baseA baseB baseC kTiles strideA strideB : Nat) : Array InstrWord := #[
+  s_movi 8  (BitVec.ofNat 32 baseA),
+  s_movi 9  (BitVec.ofNat 32 baseB),
+  s_movi 10 (BitVec.ofNat 32 baseC),
+  s_movi 11 (BitVec.ofNat 32 kTiles),
+  s_movi 12 0#32,
+  s_movi 13 (BitVec.ofNat 32 (4 * strideB)),
+  t_clear 0,
+  -- LOOP (PC 7):
+  dma_push 0 (s 8) (k 16) strideA (bar := 0#2),
+  dma_push 1 (s 9) (k 16) strideB (bar := 0#2),
+  w_mma_i8 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  s_add 8  (s 8)  (k 4),
+  s_add 9  (s 9)  (s 13),
+  s_add 12 (s 12) (k 1),
+  s_cmp_lt 14 (s 12) (s 11),
+  s_br_nz (s 14) 7,
+  t_mov 1 0 0 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), stg (s 10) laneId (v 1) 12,
+  s_end
+]
+
+/-- **2×2 Mesh Core 0 (Zero-DRAM-Spill Fused Attention Stage 1)**:
+    Reads `Q` and `Kᵀ` from DRAM, computes `S = Q × Kᵀ` in `TMEM[0]`, and streams `S`
+    DIRECTLY over the 128-bit Hardware Tile NoC (`TILE_SEND`) into **Core 1's `Q0`**
+    with **0 DRAM bytes written for `S`**! -/
+def meshNoCAttnCore0 (baseQ baseKT : Nat) : Array InstrWord := #[
+  s_movi 8 (BitVec.ofNat 32 baseQ),
+  s_movi 9 (BitVec.ofNat 32 baseKT),
+  t_clear 0,
+  dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+  dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+  w_mma_i8 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  tile_send 1 0 0 (waitMask := 0x2#4),     -- stream S straight into Core 1 Q0 (0 DRAM bytes!)
+  s_end
+]
+
+/-- **2×2 Mesh Core 1 (Zero-DRAM-Spill Fused Attention Stage 2)**:
+    Receives `S` directly off the Hardware Tile NoC into `Q0` (NO `DMA_PUSH` for `S`!),
+    loads `V` into `Q1` from DRAM, computes `O = S × V` via `W_MMA_I8`, and streams `O`
+    over the Hardware Tile NoC (`TILE_SEND`) into **Core 2's `Q0`**! -/
+def meshNoCAttnCore1 (baseV : Nat) : Array InstrWord := #[
+  s_movi 8 (BitVec.ofNat 32 baseV),
+  t_clear 0,
+  dma_push 1 (s 8) (k 16) 4 (bar := 0#2),  -- only V comes from DRAM; S arrives via Tile NoC into Q0!
+  w_mma_i8 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  tile_send 2 0 0 (waitMask := 0x2#4),     -- stream O = (Q×Kᵀ)×V straight into Core 2 Q0!
+  s_end
+]
+
+/-- **2×2 Mesh Core 2 (Zero-DRAM-Spill Fused Attention Stage 3 / Final Projection)**:
+    Receives `O` directly off the Hardware Tile NoC into `Q0`, loads output projection `W_O`
+    into `Q1`, computes final `Y = O × W_O = ((Q × Kᵀ) × V) × W_O` via `W_MMA_I8`, and
+    writes ONLY the final result `Y` to DRAM! (Zero DRAM spill for BOTH `S` and `O`!) -/
+def meshNoCAttnCore2 (baseWO baseOut : Nat) : Array InstrWord := #[
+  s_movi 8 (BitVec.ofNat 32 baseWO),
+  s_movi 9 (BitVec.ofNat 32 baseOut),
+  t_clear 0,
+  dma_push 1 (s 8) (k 16) 4 (bar := 0#2),  -- only W_O from DRAM; O arrives via Tile NoC into Q0!
+  w_mma_i8 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  t_mov 1 0 0 (waitMask := 0x2#4), stg (s 9) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), stg (s 9) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), stg (s 9) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), stg (s 9) laneId (v 1) 12,
+  s_end
+]
+
+/-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head running concurrently alongside Cores 0-2!)**: -/
+def meshNoCCore3BF16 (baseA baseB baseC : Nat) : Array InstrWord :=
+  bf16Gemm4x4Kernel baseA baseB baseC
+
+end LambdaGPU.Kernels

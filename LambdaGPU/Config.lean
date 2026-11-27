@@ -2,7 +2,7 @@
 # λ-GPU Configuration (`LambdaGPU.Config`)
 
 Parameterized hardware configuration shared by the pure Lean golden model,
-formal proofs, Sparkle RTL generators, and Verilator testbenches.
+formal proofs, `lambda-hdl` RTL generators, and Verilator testbenches.
 -/
 
 namespace LambdaGPU

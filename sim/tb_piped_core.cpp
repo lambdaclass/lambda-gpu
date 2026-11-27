@@ -1,0 +1,199 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <vector>
+#include <verilated.h>
+
+#include "VPipedTileCore.h"
+#include "../gen/v2_golden_tests.h"
+
+struct DramResp {
+  int ready_cycle;
+  uint8_t tag;
+  uint32_t d[4];
+};
+
+static void step_clk(VPipedTileCore* dut) {
+  dut->clock = 0;
+  dut->eval();
+  dut->clock = 1;
+  dut->eval();
+  dut->clock = 0;
+  dut->eval();
+}
+
+struct RunStats {
+  bool pass;
+  uint32_t cycles;
+  uint32_t retired;
+  uint32_t mma_ops;
+  uint32_t dma_tiles;
+  uint32_t dram_stalls;
+  uint32_t dram_reads;
+  uint32_t dram_writes;
+};
+
+static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
+  VPipedTileCore dut;
+  std::vector<uint32_t> gmem(512, 0);
+  for (int i = 0; i < t.init_len; ++i) gmem[i] = t.init_gmem[i];
+
+  // Reset
+  dut.reset = 1;
+  dut.start_run = 0;
+  dut.warp_enable_mask = t.warp_mask;
+  dut.core_id = 0;
+  dut.block_id = 0;
+  dut.grid_dim = 1;
+  dut.imem_we = 0;
+  dut.imem_waddr = 0;
+  dut.imem_wdata = 0;
+  dut.ext_req_ready = 1;
+  dut.ext_resp_valid = 0;
+  dut.ext_resp_tag = 0;
+  dut.ext_resp_d0 = dut.ext_resp_d1 = dut.ext_resp_d2 = dut.ext_resp_d3 = 0;
+  dut.noc_rx_valid = 0;
+  dut.noc_rx_q = 0;
+  dut.noc_rx_row = 0;
+  dut.noc_rx_d0 = dut.noc_rx_d1 = dut.noc_rx_d2 = dut.noc_rx_d3 = 0;
+  dut.noc_tx_ready = 1;
+  step_clk(&dut);
+  step_clk(&dut);
+  dut.reset = 0;
+
+  // Preload IMEM
+  for (int i = 0; i < t.imem_len; ++i) {
+    dut.imem_we = 1;
+    dut.imem_waddr = i;
+    dut.imem_wdata = t.imem[i];
+    step_clk(&dut);
+  }
+  dut.imem_we = 0;
+  dut.imem_waddr = 0;
+  dut.imem_wdata = 0;
+
+  // Pulse start_run
+  dut.start_run = 1;
+  step_clk(&dut);
+  dut.start_run = 0;
+
+  std::deque<DramResp> dram_pipe;
+  uint32_t dram_reads = 0, dram_writes = 0;
+  int max_cycles = 20000;
+  int cyc = 0;
+
+  for (; cyc < max_cycles; ++cyc) {
+    // Drive DRAM response if ready at this cycle
+    if (!dram_pipe.empty() && dram_pipe.front().ready_cycle <= cyc) {
+      const auto& r = dram_pipe.front();
+      dut.ext_resp_valid = 1;
+      dut.ext_resp_tag   = r.tag;
+      dut.ext_resp_d0    = r.d[0];
+      dut.ext_resp_d1    = r.d[1];
+      dut.ext_resp_d2    = r.d[2];
+      dut.ext_resp_d3    = r.d[3];
+    } else {
+      dut.ext_resp_valid = 0;
+      dut.ext_resp_tag   = 0;
+      dut.ext_resp_d0 = dut.ext_resp_d1 = dut.ext_resp_d2 = dut.ext_resp_d3 = 0;
+    }
+
+    dut.eval();
+
+    // Sample outgoing external 128-bit DRAM request
+    if (dut.ext_req_valid && dut.ext_req_ready) {
+      uint32_t addr = dut.ext_req_addr;
+      if (dut.ext_req_we) {
+        dram_writes++;
+        uint8_t wm = dut.ext_req_wmask;
+        uint32_t wd[4] = {dut.ext_req_wdata0, dut.ext_req_wdata1, dut.ext_req_wdata2, dut.ext_req_wdata3};
+        for (int k = 0; k < 4; ++k) {
+          if (((wm >> k) & 1) && (addr + k < gmem.size())) {
+            gmem[addr + k] = wd[k];
+          }
+        }
+      } else {
+        dram_reads++;
+        DramResp resp;
+        resp.ready_cycle = cyc + dram_latency;
+        resp.tag = dut.ext_req_tag;
+        for (int k = 0; k < 4; ++k) {
+          resp.d[k] = (addr + k < gmem.size()) ? gmem[addr + k] : 0;
+        }
+        dram_pipe.push_back(resp);
+      }
+    }
+
+    // Pop delivered response AFTER posedge latches it
+    bool popped = (!dram_pipe.empty() && dram_pipe.front().ready_cycle <= cyc);
+    step_clk(&dut);
+    if (popped) dram_pipe.pop_front();
+
+    if (dut.done && dram_pipe.empty()) break;
+  }
+
+  bool ok = (cyc < max_cycles);
+  if (!ok) {
+    std::printf("[FAIL] %-28s (DRAM=%2d): TIMEOUT after %d cycles!\n", t.name, dram_latency, max_cycles);
+  } else {
+    for (int i = 0; i < t.check_len; ++i) {
+      uint32_t got = gmem[t.check_off + i];
+      uint32_t exp = t.exp_gmem[i];
+      if (got != exp) {
+        std::printf("[FAIL] %-28s (DRAM=%2d): gmem[%d] = 0x%08x, expected 0x%08x\n",
+                    t.name, dram_latency, t.check_off + i, got, exp);
+        ok = false;
+        break;
+      }
+    }
+  }
+  return {ok, dut.perf_cycles_out, dut.perf_retired_out, dut.perf_mma_out,
+          dut.perf_dma_out, dut.perf_stalls_out, dram_reads, dram_writes};
+}
+
+static int run_suite(int dram_latency) {
+  std::printf("\n==========================================================================================\n");
+  std::printf("  λ-GPU v2 PipedTileCore (4-Stage + SyncBRAM + 128b DRAM) | DRAM_LATENCY = %2d cycles\n", dram_latency);
+  std::printf("==========================================================================================\n");
+  std::printf("%-28s | %6s | %6s | %6s | %5s | %6s | %6s | %s\n",
+              "Kernel", "Cycles", "Ret", "MMA", "DMA", "Stalls", "Rd/Wr", "Status");
+  std::printf("------------------------------------------------------------------------------------------\n");
+
+  int fails = 0;
+  RunStats s_simt{}, s_tile{}, s_lat1{}, s_lat4{}, s_gemm1{}, s_gemm2{};
+  for (int i = 0; i < kNumV2Tests; ++i) {
+    const auto& t = *kAllV2Tests[i];
+    auto st = run_kernel(t, dram_latency);
+    std::printf("%-28s | %6u | %6u | %6u | %5u | %6u | %3u/%-2u | %s\n",
+                t.name, st.cycles, st.retired, st.mma_ops, st.dma_tiles, st.dram_stalls,
+                st.dram_reads, st.dram_writes, st.pass ? "PASS" : "FAIL");
+    if (!st.pass) fails++;
+    if (std::strcmp(t.name, "matMul_4x4_simt") == 0) s_simt = st;
+    if (std::strcmp(t.name, "tileGemm_4x4_wmma") == 0) s_tile = st;
+    if (std::strcmp(t.name, "latHide_1warp_16w") == 0) s_lat1 = st;
+    if (std::strcmp(t.name, "latHide_4warp_16w") == 0) s_lat4 = st;
+    if (std::strcmp(t.name, "tiledGemm_4x16x4_1warp") == 0) s_gemm1 = st;
+    if (std::strcmp(t.name, "tiledGemm_4x16x4_2warp_spec") == 0) s_gemm2 = st;
+  }
+  std::printf("------------------------------------------------------------------------------------------\n");
+  std::printf("  * GEMM 4x4 Ablation (SIMT vs Tile W_MMA)     : %u cyc -> %u cyc (%.2fx faster!)\n",
+              s_simt.cycles, s_tile.cycles, s_tile.cycles ? (double)s_simt.cycles / s_tile.cycles : 0.0);
+  std::printf("  * SIMT Latency Hiding (1-Warp vs 4-Warp 16w) : %u cyc -> %u cyc (%.2fx faster!)\n",
+              s_lat1.cycles, s_lat4.cycles, s_lat4.cycles ? (double)s_lat1.cycles / s_lat4.cycles : 0.0);
+  std::printf("  * K-Tiled GEMM 4x16x4 (1-Warp vs 2-Warp Spec): %u cyc -> %u cyc (%.2fx faster!)\n",
+              s_gemm1.cycles, s_gemm2.cycles, s_gemm2.cycles ? (double)s_gemm1.cycles / s_gemm2.cycles : 0.0);
+  return fails;
+}
+
+int main(int argc, char** argv) {
+  Verilated::commandArgs(argc, argv);
+  int fails = 0;
+  fails += run_suite(1);
+  fails += run_suite(50);
+  if (fails == 0) {
+    std::printf("\n=== ALL 32/32 PIPED TILE CORE RUNS (16 KERNELS x {1-CYC, 50-CYC DRAM}) PASSED BIT-FOR-BIT! ===\n");
+  }
+  return fails ? 1 : 0;
+}

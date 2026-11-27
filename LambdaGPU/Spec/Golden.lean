@@ -1,11 +1,12 @@
 import LambdaGPU.Config
 import LambdaGPU.Spec.ISA
+import LambdaGPU.HDL.BF16
 
 /-!
 # Pure Golden Functional Simulator for λISA-64 (`LambdaGPU.Spec.Golden`)
 
 Serves as the mathematical reference semantics for λ-GPU across all phases.
-Both Sparkle RTL JIT and Verilator SystemVerilog co-simulation must match
+Both `lambda-hdl` FIRRTL/CIRCT `firtool` and direct SystemVerilog co-simulation must match
 this golden model bit-for-bit.
 -/
 
@@ -294,6 +295,33 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
         (List.range d).foldl (fun sum k =>
           sum + tileA.getD (r * d + k) 0#32 * tileB.getD (k * d + c) 0#32
         ) (accTile.getD idx 0#32)
+      let w' := { w with pc := nextPc }
+      { st with warps := st.warps.set! wid w', tqueues := tqs2, tmem := st.tmem.set! tIdx newTile, cycles := st.cycles + 1 }
+  -- W_MMA_BF16 (pop A from Q[src0], B from Q[src1], BF16 matmul-accumulate into TMEM[dst] low 16 bits)
+  else if op == Op.W_MMA_BF16 then
+    let qA := ins.src0.toNat % st.cfg.numTileQueues
+    let qB := ins.src1.toNat % st.cfg.numTileQueues
+    let qaArr := st.tqueues.getD qA #[]
+    let qbArr := st.tqueues.getD qB #[]
+    if qaArr.isEmpty || qbArr.isEmpty then
+      { st with cycles := st.cycles + 1 }
+    else
+      let tileA := qaArr[0]!
+      let tileB := qbArr[0]!
+      let tqs1 := st.tqueues.set! qA (qaArr.extract 1 qaArr.size)
+      let tqs2 := tqs1.set! qB (qbArr.extract 1 qbArr.size)
+      let tIdx := dstIdx % 4
+      let d := st.cfg.tileDim
+      let accTile := st.tmem.getD tIdx (Array.replicate (d * d) 0#32)
+      let newTile := Array.ofFn (n := d * d) fun ⟨idx, _⟩ =>
+        let r := idx / d
+        let c := idx % d
+        let res16 := (List.range d).foldl (fun sum16 k =>
+          let a16 := BitVec.extractLsb' 0 16 (tileA.getD (r * d + k) 0#32)
+          let b16 := BitVec.extractLsb' 0 16 (tileB.getD (k * d + c) 0#32)
+          LambdaGPU.HDL.BF16.bf16MacSpec a16 b16 sum16
+        ) (BitVec.extractLsb' 0 16 (accTile.getD idx 0#32))
+        BitVec.zeroExtend 32 res16
       let w' := { w with pc := nextPc }
       { st with warps := st.warps.set! wid w', tqueues := tqs2, tmem := st.tmem.set! tIdx newTile, cycles := st.cycles + 1 }
   -- T_MOV (drain row `imm16` of TMEM[src0] into VGPR[dst] across lanes)

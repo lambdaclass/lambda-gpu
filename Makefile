@@ -1,39 +1,38 @@
-.PHONY: all proofs synth golden cosim-core cosim-tile cosim-mesh audit yosys clean
+.PHONY: all proofs gen firtool verilator verilator-direct audit bug-inject yosys clean
 
-all: proofs synth golden cosim-core cosim-tile cosim-mesh audit
+all: proofs gen firtool verilator audit bug-inject
 
 proofs:
 	lake build LambdaGPU
 
-synth:
-	lake build LambdaGPU.RTL.UnitSynth LambdaGPU.RTL.CoreSynth LambdaGPU.RTL.TileCoreSynth LambdaGPU.RTL.MeshSynth
+gen:
+	lake build lambda-gpu-gen
+	lake exe lambda-gpu-gen
 
-golden:
-	lake build lambda-gpu-smoke lambda-gpu-golden
-	lake exe lambda-gpu-smoke
-	lake exe lambda-gpu-golden
+firtool: gen
+	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
+	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2_firtool.sv ==="
+	@grep -nE "^module |PipedTileCore u_core" gen/LambdaMesh2x2_firtool.sv
 
-cosim-core:
-	lake build lambda-gpu-cosim
-	lake exe lambda-gpu-cosim
-	verilator --cc --exe --build -j 0 --prefix VLambdaGPU_RTL_Core_lambdaCore --Mdir sim/obj_core sim/lambda_gpu_core.sv sim/tb_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT
-	./sim/obj_core/VLambdaGPU_RTL_Core_lambdaCore
+verilator: firtool
+	verilator --cc --exe --build -j 0 --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_core gen/PipedTileCore_firtool.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
+	./sim/obj_v2_core/VPipedTileCore
+	verilator --cc --exe --build -j 0 --top-module LambdaMesh2x2 --prefix VLambdaMesh2x2 --Mdir sim/obj_v2_mesh gen/LambdaMesh2x2_firtool.sv sim/tb_mesh_noc.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
+	./sim/obj_v2_mesh/VLambdaMesh2x2
 
-cosim-tile:
-	lake build lambda-gpu-tile-cosim
-	lake exe lambda-gpu-tile-cosim
-	verilator --cc --exe --build -j 0 --prefix VLambdaGPU_RTL_TileCore_lambdaTileCore --Mdir sim/obj_tile sim/lambda_gpu_tile_core.sv sim/tb_tile_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT
-	./sim/obj_tile/VLambdaGPU_RTL_TileCore_lambdaTileCore
+verilator-direct: gen
+	verilator --cc --exe --build -j 0 --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_direct_core gen/PipedTileCore.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
+	./sim/obj_v2_direct_core/VPipedTileCore
 
-cosim-mesh: cosim-tile
-	verilator --cc --exe --build -j 0 --prefix VLambdaGPU_RTL_Mesh_lambdaMesh2x2 --Mdir sim/obj_mesh sim/lambda_gpu_mesh_2x2.sv sim/tb_mesh.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT
-	./sim/obj_mesh/VLambdaGPU_RTL_Mesh_lambdaMesh2x2
-
-audit:
+audit: proofs
 	lake env lean LambdaGPU/Proofs/Audit.lean
 
-yosys:
-	./scripts/yosys_ppa.sh
+bug-inject: proofs
+	./scripts/bug_injection_test.sh
+
+yosys: gen
+	./scripts/yosys_v2_ppa.sh
 
 clean:
-	rm -rf sim/obj_* sim/*.h
+	rm -rf gen sim/obj_v2_*

@@ -1,5 +1,5 @@
 {
-  description = "lambda-gpu (λ-GPU): Formally verified 64-bit Tile-Dataflow + SIMT GPU in Lean 4 + Sparkle";
+  description = "lambda-gpu (λ-GPU): Formally verified 64-bit 4-stage pipelined Tile-Dataflow + SIMT GPU built on lambda-hdl + CIRCT";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -38,13 +38,13 @@
                 sha256 = asset.sha256;
               };
               nativeBuildInputs = [ pkgs.zstd ]
-                ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.autoPatchelfHook ];
-              buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
+              buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
               autoPatchelfIgnoreMissingDeps = true;
               dontConfigure = true;
               dontBuild = true;
               dontStrip = true;
-              dontFixup = pkgs.stdenv.isDarwin;
+              dontFixup = pkgs.stdenv.hostPlatform.isDarwin;
               unpackPhase = "tar --zstd -xf $src";
               installPhase = "mkdir -p $out && cp -R lean-4.32.1-${asset.name}/. $out/";
             };
@@ -52,6 +52,8 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               leanRelease
+              circt       # firtool: industrial FIRRTL 4.0 -> hierarchical SystemVerilog
+              nextpnr
               clang
               gcc
               gnumake

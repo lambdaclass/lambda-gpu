@@ -1,76 +1,75 @@
-# `lambda-gpu` (λ-GPU)
+# `lambda-gpu` (λ-GPU) v2.0
 
-**A formally verified, zero-CPU-compromise 64-bit Tile-Dataflow + SIMT Compute GPU built from scratch in Lean 4 + [Sparkle HDL](https://github.com/Verilean/sparkle).**
-
-One Lean 4 codebase holds the **formal ISA specification**, **33 machine-checked zero-`sorry` proofs**, **verified Triton-style Tile compiler**, **golden simulator**, **Sparkle RTL**, and **emitted SystemVerilog** — verified bit-for-bit in **Verilator** and synthesized for **Xilinx 7-series FPGAs** in **Yosys**.
+**A from-scratch, zero-CPU-compromise, formally verified 64-bit Tile-Dataflow + SIMT Compute GPU (`λISA-64`) built in Lean 4 on [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl) — ZERO Sparkle, ZERO `sorry`, CIRCT `firtool` + Verilator + Yosys Xilinx 7-Series verified.**
 
 ---
 
-## Architectural Highlights
+## Architectural Highlights (v2.0)
 
-- **Zero-Compromise 64-Bit Native GPU ISA (`λISA-64`):**
-  - **Explicit Scalar + Vector + Matrix Split:** 64 × 32-bit `SGPR`s per warp (`SALU`), 128 × 32-bit `VGPR`s/lane (`VALU`, 3R1W replicated-RAM), and dedicated Blackwell-style **`TMEM` accumulator tiles** (`T0`: 16 × 32-bit regs beside `W_MMA`, zero VGPR port pressure).
-  - **Unified 8-Bit Source Operand Namespace (RDNA-style):** Every `src0/src1/src2` encodes `VGPR (0..127)`, `SGPR (128..191)`, or `inline const / LANE_ID (192..255)` — zero-cost scalar-to-vector broadcast in every instruction and full 32-bit `MOVI` immediates.
-  - **Explicit `EXEC` Mask + `P1..P3` Per-Lane Predication:** Branchless short `if/else` (`@P1` / `@!P1`) and RDNA-style `S_AND_SAVEEXEC` / `S_XOR_EXEC` / `S_OR_EXEC` divergence — zero hidden hardware IPDOM stack.
-  - **Hardware Tile Queues (`TQUEUE` `Q0`/`Q1`) + Async 2D `DMA_PUSH` + 16-MAC/cycle `W_MMA`:** Replaces brittle manual `mbarrier` double-buffering with bounded hardware FIFO backpressure and SASS-style 4-barrier async sync (`waitMask(4)` + `depBar(2)`).
-  - **4-Bank Coalescing Global Memory + 4-Bank Shared Scratchpad SRAM (`LDS`/`STS`) + Single-Cycle `V_SHFL` Crossbar + `V_DP4A` (packed 4×INT8) + Proved `BF16` Multiplier.**
-  - **2×2 Multi-Core Mesh (`lambdaMesh2x2`):** 4 independent 3-Engine `TileCore`s (**64 concurrent threads**, **64 MACs/cycle aggregate matrix peak**) with formally verified deadlock-free XY Tile NoC routing.
+- **100% Native 64-bit GPU ISA (`λISA-64`)** — Zero RISC-V/CPU compromise: 4-bit SASS async barrier `waitMask`, 2-bit `depBar`, 3-bit lane predication (`EXEC`, `UNIFORM`, `P1..P3` / `!P1..P3`), unified operands (VGPR / SGPR / inline constants / `LANE_ID`), `V_MAC`, `V_DP4A`, `V_SHFL`, RDNA-style `S_AND_SAVEEXEC` / `S_XOR_EXEC` / `S_OR_EXEC`, `DMA_PUSH`, `W_MMA_I8`, **`W_MMA_BF16`**, `T_CLEAR`, `T_MOV`, and **`TILE_SEND`**.
+- **4-Stage Pipelined `PipedTileCore` (`IF → ID/RF → EX → WB`)** ([PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean)):
+  - 4-warp Round-Robin interleaving with **non-blocking warp replay** on scoreboard/TQUEUE hazards (zero head-of-line blocking!).
+  - **15 true Xilinx Block RAMs** (`1 × RAMB36E1` IMEM + `14 × RAMB18E1` SGPR/VGPR) via `lambda-hdl`'s explicit `MemKind.syncBRAM` — eliminating **9.88×** of Sparkle v1's LUTRAM bloat!
+  - **External 128-bit Split-Transaction DRAM Bus** with 4-warp concurrent non-blocking `LDG`, pipelined 4-beat `DMA_PUSH`, and automatic coalesced / broadcast / scattered LSU serialization.
+  - **K-Pipelined Matrix Engine** (`4 INT32 + 4 BF16 MACs/cycle`) with double-buffered `TQUEUE` (`Q0`, `Q1`) and on-core `TMEM` accumulator.
+  - **Direct Core-to-Core `TILE_SEND` Hardware Tile NoC** streaming 4×4 tiles directly from `TMEM` into remote cores' `Q0`/`Q1` with **0 DRAM bytes spilled**.
+- **True Hierarchical 2×2 Multi-Core Mesh (`LambdaMesh2x2`)** ([Mesh2x2.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/Mesh2x2.lean)):
+  - Preserves **`4 × PipedTileCore` (`u_core0`..`u_core3`)** through **CIRCT `firtool 1.163.0`**, Verilator, and Yosys (`213 KB` vs. Sparkle's `631 KB` flattened monolith!).
+- **Machine-Checked Formal Verification (Zero `sorry`)**:
+  - **33 zero-`sorry` Lean 4 theorems** covering ISA codec bijections, SIMT divergence partition/restoration, `lambda-hdl` ALU & optimizer equivalence (`rfl` + `eval_opt`), BFloat16 multiply/add/MAC equivalence & algebraic laws, warp scheduler work-conservation & bounded-wait fairness, `TQUEUE` non-overflow, SASS barrier soundness, XY-routing deadlock freedom, and TileDSL compiler barrier safety.
+  - **5/5 injected real GPU bugs rejected** at compile time ([bug_injection_test.sh](file:///home/unbalancedparen/projects/lambda-gpu/scripts/bug_injection_test.sh)).
+  - **4 formal `HAssert` invariants** embedded directly in RTL (`TQUEUE` overflow & allocation safety).
 
 ---
 
-## Verified Results (Real Measurements)
+## Verified Benchmark & PPA Results
 
-### 1. Verilator Co-Simulation — Phase 1+2 Base SIMT Core (`sim/lambda_gpu_core.sv`)
-All **8/8 kernels** match the Lean Golden Model bit-for-bit (with `reduceSum_shfl` & `dp4a_int8x4` also verified 3-way on Sparkle's pure Lean Signal Simulator):
+### 1. Verilator 5.054 Bit-for-Bit Verification — `PipedTileCore` (`CIRCT firtool` SV & Direct SV)
+All **16 kernels × {1-cycle DRAM, 50-cycle external DRAM} = 32/32 runs PASS** bit-for-bit against Lean's pure Golden oracle ([Golden.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Spec/Golden.lean)):
 
-| Kernel | Warps | Cycles | Retired | CPI | Coalesced Hits | Status |
-|---|---:|---:|---:|---:|---:|---|
-| `vecAdd_8` | 1 | 23 | 22 | 1.05 | 6 | PASS |
-| `matMul_4x4` | 1 | 183 | 182 | 1.01 | 36 | PASS |
-| `reduceSum_shfl` (`V_SHFL XOR`) | 1 | 10 | 9 | 1.11 | 2 | PASS |
-| `divergent_pred` (`@P1`/`@!P1`) | 1 | 9 | 8 | 1.12 | 2 | PASS |
-| `exec_divergence` (`S_AND_SAVEEXEC`) | 1 | 13 | 12 | 1.08 | 2 | PASS |
-| `dp4a_int8x4` (`V_DP4A`) | 1 | 10 | 9 | 1.11 | 3 | PASS |
-| `multiWarp_shared_bar` (16 threads, `STS`/`S_BAR`/`LDS`) | 4 | 49 | 48 | 1.02 | 16 | PASS |
-| `bank_conflict_ser` (4-way Bank-0 conflict fallback) | 1 | 16 | 7 | 2.29 | 0 | PASS |
+| Kernel | Feature Exercised | 1-Cycle DRAM (cyc) | **50-Cycle DRAM (cyc)** | MMA MACs | DRAM Rd/Wr | Status |
+|---|---|---:|---:|---:|---:|---:|
+| `vecAdd` | Coalesced 128-bit `LDG`/`STG` | 160 | 552 | 0 | 8 / 4 | PASS |
+| `matMul_4x4_simt` | SIMT `V_MAC` + broadcast `LDG` | 760 | 2,328 | 0 | 32 / 4 | PASS |
+| `reduceSum_shfl` | `V_SHFL XOR` butterfly reduction | 37 | 86 | 0 | 1 / 1 | PASS |
+| `divergent_pred` | Branchless `@P1`/`@!P1` predication | 33 | 82 | 0 | 1 / 1 | PASS |
+| `exec_divergence` | RDNA `S_AND_SAVEEXEC`/`XOR`/`OR` | 49 | 98 | 0 | 1 / 1 | PASS |
+| `dp4a_int8x4` | Packed 4×INT8 `V_DP4A` | 38 | 136 | 0 | 2 / 1 | PASS |
+| `multiWarp_shared_bar` | 4 Warps × 4-Bank `SMEM` + `S_BAR` | 71 | 118 | 0 | 4 / 4 | PASS |
+| `bankConflict_4way` | 4-way scattered LSU serialization | 32 | 81 | 0 | 4 / 4 | PASS |
+| `tileGemm_4x4_wmma` | `DMA_PUSH` + `W_MMA_I8` + `TMEM` | 84 | **132** | 64 | 8 / 4 | PASS |
+| `bf16_gemm_4x4_wmma` | Native **`W_MMA_BF16`** (bit-exact!) | 84 | **132** | 64 | 8 / 4 | PASS |
+| `warpSpec_gemm_4x8x4` | 2-Warp Producer/Consumer `TQUEUE` | 125 | 175 | 128 | 16 / 4 | PASS |
+| `fused_flash_attn_4x4` | 3-Engine Fused Attention (`Q×Kᵀ→ReLU→×V`) | 192 | 288 | 128 | 16 / 8 | PASS |
+| `latHide_1warp_16w` | 1-Warp baseline (50-cyc DRAM) | 200 | 592 | 0 | 8 / 4 | PASS |
+| `latHide_4warp_16w` | **4-Warp SIMT Latency Hiding** | 98 | **181** | 0 | 8 / 4 | PASS |
+| `tiledGemm_4x16x4_1warp` | 1-Warp K-tiled GEMM baseline | 216 | 408 | 256 | 32 / 4 | PASS |
+| `tiledGemm_4x16x4_2warp_spec` | **2-Warp Double-Buffered `DMA`+`W_MMA`** | 185 | **257** | 256 | 32 / 4 | PASS |
 
-### 2. Verilator Co-Simulation — Phase 3 TileCore (`sim/lambda_gpu_tile_core.sv`) & Ablation
-All **5/5 kernels** match the Lean Golden Model bit-for-bit:
+**Key Measured Ablations at Realistic 50-Cycle External DRAM Latency:**
+- **Tile-Dataflow vs. SIMT GEMM (`4×4`)**: `2,328 cyc → 132 cyc` (**`17.64×` faster!**)
+- **4-Warp SIMT Latency Hiding (`16 words`)**: `592 cyc (408 stall) → 181 cyc (98 stall)` (**`3.27×` faster!**)
+- **Warp-Specialized Double-Buffered Overlap (`4×16×4`)**: `408 cyc → 257 cyc` (**`1.59×` faster!**)
 
-| Kernel | Warps | Cycles | Retired | Matrix MACs | DMA Tiles | Effective MACs/Cyc | Status |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `matMul_4x4_valu` (Baseline Vector `V_MAC`) | 1 | 183 | 182 | 0 | 0 | — | PASS |
-| `tileGemm_4x4_wmma` (`DMA_PUSH`+`TQUEUE`+`W_MMA`+`TMEM`) | 1 | **29** | **16** | 64 | 2 | 2.21 | PASS |
-| `warpSpec_gemm_4x8x4` (2-Warp Producer/Consumer) | 2 | **61** | 44 | 128 | 4 | 2.10 | PASS |
-| `fused_flash_attn_4x4` (`Q×Kᵀ → ReLU/Norm → P×V`) | 1 | **63** | 38 | 128 | 4 | 2.03 | PASS |
-| `multiWarp_shared_bar` (4 Warps × 4 Lanes) | 4 | 49 | 48 | 0 | 0 | — | PASS |
+### 2. Hierarchical 2×2 Mesh + Direct Hardware Tile NoC (`LambdaMesh2x2_firtool.sv`)
+Heterogeneous 4-core execution: `Core 0 (S = Q×Kᵀ) --TILE_SEND--> Core 1 (O = S×V) --TILE_SEND--> Core 2 (Y = O×W_O → DRAM)` + concurrent `Core 3 (BF16 GEMM)`:
+- **1-Cycle DRAM**: `131` wall cycles | `256` aggregate MMA MACs | `2` direct Tile NoC hops | **0 DRAM bytes spilled for `S` & `O`** | **PASS**
+- **50-Cycle DRAM**: **`179` wall cycles** (only +48 cyc overhead across 3 dependent attention stages!) | `256` aggregate MMA MACs | `2` direct Tile NoC hops | **0 DRAM bytes spilled for `S` & `O`** | **PASS**
 
-- **4×4 GEMM Ablation Speedup:** `183 → 29 cycles` = **6.31× faster** (**11.4× fewer retired instructions**).
+### 3. Yosys Xilinx 7-Series PPA & `ABC9` Timing (`Sparkle v1` vs. `lambda-hdl v2`)
 
-### 3. Verilator Co-Simulation — Phase 4 2×2 Multi-Core Mesh (`sim/lambda_gpu_mesh_2x2.sv`)
-Running 4 cores concurrently (2 Attention Heads + 2-Warp FFN Up + FFN Down):
-- **Wall Cycles:** `62` | **Aggregate Retired:** `136` | **Aggregate Matrix MACs:** `448` | **DMA Tiles:** `14` | **Effective MACs/cyc:** `7.23` — **4/4 cores PASS bit-for-bit!**
+| Metric (`synth_xilinx -family xc7`) | Sparkle v1 Unpipelined `lambdaTileCore` | **`lambda-hdl` v2 4-Stage `PipedTileCore`** | Delta |
+|---|---:|---:|---:|
+| **Estimated Logic Cells (LCs)** | 8,867 | **8,709** | **-158 LCs** (with BF16 + 4-stage pipe + 128b DRAM + NoC!) |
+| **DSP48E1 Slices** | 112 | **48** | **`2.33×` fewer DSPs** |
+| **True Xilinx Block RAMs** | **0** | **`15` (`1 RAMB36E1` + `14 RAMB18E1`)** | **Real BRAMs for IMEM, SGPR, VGPR** |
+| **Distributed LUTRAMs** | 1,264 (`RAM32M`/`RAM64M`) | **128 (`RAM64X1S`)** | **`9.88×` fewer LUTRAMs** |
+| **Flip-Flops / Latches** | 1,543 / 0 | **3,616 / 0** | 0 latches |
+| **Yosys `ABC9` Pre-Map AIG Depth (`lev`, avg)** | 107 (avg 11.15) | **55 (avg 3.83)** | **`1.95×` peak / `2.91×` avg shallower** |
+| **Yosys `ABC9` Mapped Box Depth (`levB`, avg)** | 35 (avg 3.33) | **29 (avg 2.14)** | **`1.21×` peak / `1.56×` avg shallower** |
+| **2×2 Mesh SV Size & Structure** | 631 KB flattened monolith | **213 KB hierarchical (`4 × PipedTileCore`)** | **`2.96×` smaller, true hierarchy** |
 
-### 4. Yosys Xilinx 7-Series FPGA Synthesis (`scripts/yosys_ppa.sh`)
-Zero latches, clean `DSP48E1` + distributed RAM inference across all modules:
-
-| Module | Est. Logic Cells (LCs) | Flip-Flops | DSP48E1 | RAM32M / RAM64M | Latches |
-|---|---:|---:|---:|---:|---:|
-| `saluSig` (32-bit Scalar ALU) | 338 | 0 | 3 | 0 | 0 |
-| `valuSig` (32-bit Lane ALU + MAC + DP4A) | 621 | 0 | 15 | 0 | 0 |
-| `bf16MulSig` (Proved BFloat16 Multiplier) | **22** | 0 | **1** | 0 | 0 |
-| `lambdaCore` (4-Lane × 4-Warp SIMT Core) | 7,285 | 798 | 63 | 1,136 | 0 |
-| `lambdaTileCore` (+ `TQUEUE` + DMA + `W_MMA` + `TMEM`) | **8,867** | 1,543 | 112 | 1,264 | 0 |
-
-- **Throughput / Area Win:** Adding the full Tile-Dataflow + 16-MAC/cycle Matrix Engine costs only **+21.7% LCs** (`7,285 → 8,867`) while delivering **6.31× GEMM speedup** = **5.18× higher GEMM Throughput per Logic Cell** (and **3.55× higher Throughput per DSP48E1**).
-
-### 5. Formal Verification Inventory (33 Theorems, **Zero `sorry`**, 5/5 Bug-Injection Rejections)
-- **ISA Codec & Masks (`LambdaGPU/Proofs/CodecProofs.lean`):** Exact 64-bit bijection (`decodeRaw_encodeRaw`, `encodeRaw_decodeRaw`), `mkMovi_imm32`, `EXEC` divergence disjointness & completeness, `rdna_exec_if_else_restore`, `dp4aSpec_comm`.
-- **RTL ≡ Spec Bit-Exactness (`LambdaGPU/Proofs/ALUProofs.lean`, `BF16Proofs.lean`):** `valuSig_eq_spec`, `saluSig_eq_spec`, `dp4aSig_eq_spec`, `activeMaskSig_eq_spec`, `sext8to32_eq`, `sext16to32_eq`, `bf16MulSig_eq_spec`, `bf16MulSpec_one_left`, `bf16MulSpec_zero_left`.
-- **Concurrency & Async Safety (`LambdaGPU/Proofs/SchedulerProofs.lean`):** 4-warp scheduler work-conserving, soundness, and **K=4 bounded starvation-freedom** (`rrSelect4_bounded_wait_4`); `TQUEUE` capacity/no-overflow invariant (`tqueue_never_overflows`); SASS 4-barrier drain guarantee (`barrier_wait_guarantees_drained`); disjoint async commutativity (`async_commutes_when_disjoint`).
-- **2×2 Tile NoC (`LambdaGPU/Proofs/NoCProofs.lean`):** Zero-axiom proofs of XY routing livelock-freedom (`xyNextHop_decreases_dist`), 2-hop bounded delivery (`xyNextHop_reaches_in_2_hops`), and Y→X turn prohibition (`xyNextHop_no_y_to_x_turn`).
-- **Verified Tile Compiler (`LambdaGPU/Compiler/TileDSL.lean`):** `compileGemm4x4_barrier_safe`, `compileWarpSpecGemm_barrier_safe`, `compileFusedAttention_barrier_safe`.
-- **Bug-Injection Audit (`scripts/bug_injection_test.sh`):** 5/5 injected classic GPU bugs rejected at compile time by Lean 4.
+> **Honest Timing Caveat**: `PipedTileCore`'s remaining peak combinational cone (`levB = 29`) is the single-cycle `bf16MacWire` (`mul + add + CLZ + normalize` in one cycle, pinpointed directly by `LambdaHDL.Estimate.reportPPA`). Splitting `W_MMA_BF16` into a 2-stage `mul → add` pipeline is a clean next step to push Xilinx 7-series `Fmax` even higher. Similarly, compared to full-featured open-source GPUs like `Vortex` (full RV32IMAF + L1/L2 caches + full FP32), `lambda-gpu` targets a compact, formally verified ML/Tile-Dataflow compute core (`INT32` + `DP4A` + `BF16` + hardware `TQUEUE`/`TMEM`/`TILE_SEND`).
 
 ---
 
@@ -78,7 +77,6 @@ Zero latches, clean `DSP48E1` + distributed RAM inference across all modules:
 
 ```bash
 nix develop
-make all          # Build all proofs, emit all SystemVerilog, run Golden + Verilator Core/TileCore/2x2 Mesh + Axiom Audit
-./scripts/bug_injection_test.sh
-./scripts/yosys_ppa.sh
+make all          # Build Lean + 33 proofs + static check + emit FIRRTL/SV + CIRCT firtool + Verilator (32 core runs + 2x2 Mesh) + Axiom Audit + 5/5 Bug-Injection Audit
+make yosys        # Run Yosys Xilinx 7-series PPA & ABC9 timing comparison (Sparkle v1 vs lambda-hdl v2)
 ```
