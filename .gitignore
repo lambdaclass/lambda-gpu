@@ -1,0 +1,7 @@
+.lake/
+build/
+sim/obj_*/
+sim/*.vcd
+sim/*.vvp
+*.sv.tmp
+result
