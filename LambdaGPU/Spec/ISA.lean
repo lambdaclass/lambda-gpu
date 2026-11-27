@@ -171,6 +171,8 @@ namespace Op
   def V_CMP_ULT      : BitVec 8 := 0x32#8
   def V_SHFL         : BitVec 8 := 0x33#8
   def V_BF16_MAC     : BitVec 8 := 0x34#8
+  def V_BF16_RELU    : BitVec 8 := 0x35#8
+  def V_BF16_MAX     : BitVec 8 := 0x36#8
 
   -- Memory (0x50..0x5F)
   def LDG            : BitVec 8 := 0x50#8
@@ -220,6 +222,15 @@ def valuSpec (opcode : BitVec 8) (a b c : BitVec 32) : BitVec 32 :=
   else if opcode == Op.V_MAX then if BitVec.slt a b then b else a
   else if opcode == Op.V_MOV then a
   else if opcode == Op.V_SEL then if c != 0#32 then a else b
+  else if opcode == Op.V_BF16_RELU then
+    if BitVec.extractLsb' 15 1 a == 1#1 then 0#32 else BitVec.zeroExtend 32 (BitVec.extractLsb' 0 16 a)
+  else if opcode == Op.V_BF16_MAX then
+    let sA := BitVec.extractLsb' 15 1 a == 1#1
+    let sB := BitVec.extractLsb' 15 1 b == 1#1
+    let mA := BitVec.extractLsb' 0 15 a
+    let mB := BitVec.extractLsb' 0 15 b
+    let aGeB := if sA != sB then !sA else if !sA then !(BitVec.ult mA mB) else BitVec.ult mA mB
+    BitVec.zeroExtend 32 (BitVec.extractLsb' 0 16 (if aGeB then a else b))
   else 0#32
 
 /-- Pure specification of the 32-bit Scalar ALU. -/

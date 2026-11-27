@@ -139,6 +139,36 @@ def meshNoCAttnCore2 (baseWO baseOut : Nat) : Array InstrWord := #[
   s_end
 ]
 
+/-- **Native BFloat16 Fused FlashAttention Tile (`O = ReLU_BF16(Q × Kᵀ) × V`)**:
+    100% native BFloat16 end-to-end:
+    Stage 1: `S = Q × Kᵀ` via 2-stage pipelined `W_MMA_BF16` into `TMEM[0]`
+    Stage 2: Per-row SIMT `V_BF16_RELU` activation directly out of `TMEM` (clamps negative BF16 scores to `0.0`)
+    Stage 3: `O = P × V` via 2-stage pipelined `W_MMA_BF16` into `TMEM[0]` -> store `O`! -/
+def bf16FusedAttn4x4Kernel (baseQ baseKT baseV baseTmpP baseOut : Nat) : Array InstrWord := #[
+  s_movi 8  (BitVec.ofNat 32 baseQ),
+  s_movi 9  (BitVec.ofNat 32 baseKT),
+  s_movi 10 (BitVec.ofNat 32 baseTmpP),
+  t_clear 0,
+  dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+  dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+  w_mma_bf16 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  t_mov 1 0 0 (waitMask := 0x2#4), { pred := Pred.exec, opcode := Op.V_BF16_RELU, dst := 1#7, src0 := v 1 }, stg (s 10) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), { pred := Pred.exec, opcode := Op.V_BF16_RELU, dst := 1#7, src0 := v 1 }, stg (s 10) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), { pred := Pred.exec, opcode := Op.V_BF16_RELU, dst := 1#7, src0 := v 1 }, stg (s 10) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), { pred := Pred.exec, opcode := Op.V_BF16_RELU, dst := 1#7, src0 := v 1 }, stg (s 10) laneId (v 1) 12,
+  s_movi 11 (BitVec.ofNat 32 baseV),
+  s_movi 12 (BitVec.ofNat 32 baseOut),
+  t_clear 0,
+  dma_push 0 (s 10) (k 16) 4 (bar := 0#2),
+  dma_push 1 (s 11) (k 16) 4 (bar := 0#2),
+  w_mma_bf16 0 0 1 (waitMask := 0#4) (bar := 1#2),
+  t_mov 1 0 0 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 0,
+  t_mov 1 0 1 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 4,
+  t_mov 1 0 2 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 8,
+  t_mov 1 0 3 (waitMask := 0x2#4), stg (s 12) laneId (v 1) 12,
+  s_end
+]
+
 /-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head running concurrently alongside Cores 0-2!)**: -/
 def meshNoCCore3BF16 (baseA baseB baseC : Nat) : Array InstrWord :=
   bf16Gemm4x4Kernel baseA baseB baseC

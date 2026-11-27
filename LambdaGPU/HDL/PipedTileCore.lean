@@ -467,7 +467,8 @@ private def declExecuteB : ModuleM Unit := do
 
   -- EX control & result muxes
   let isSalu := HExpr.bvUle (.litBV 0x01#8) s2OpW &&& HExpr.bvUle s2OpW (.litBV 0x0C#8)
-  let isValu := HExpr.bvUle (.litBV 0x20#8) s2OpW &&& HExpr.bvUle s2OpW (.litBV 0x2F#8) &&& ~~~(s2OpW === .litBV Op.V_MOVI)
+  let isValu := (HExpr.bvUle (.litBV 0x20#8) s2OpW &&& HExpr.bvUle s2OpW (.litBV 0x2F#8) &&& ~~~(s2OpW === .litBV Op.V_MOVI)) |||
+                (s2OpW === .litBV Op.V_BF16_RELU) ||| (s2OpW === .litBV Op.V_BF16_MAX)
   let isShfl := s2OpW === .litBV Op.V_SHFL
   let isTMov := s2OpW === .litBV Op.T_MOV
   let isVMovi := s2OpW === .litBV Op.V_MOVI

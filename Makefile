@@ -1,6 +1,6 @@
-.PHONY: all proofs gen firtool verilator verilator-direct audit bug-inject yosys clean
+.PHONY: all proofs gen firtool verilator verilator-direct cec audit bug-inject yosys pnr clean
 
-all: proofs gen firtool verilator audit bug-inject
+all: proofs gen firtool verilator cec audit bug-inject
 
 proofs:
 	lake build LambdaGPU
@@ -13,9 +13,9 @@ firtool: gen
 	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
 	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
 	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaGPUCoreAXI4.fir -o gen/LambdaGPUCoreAXI4_firtool.sv
-	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2_firtool.sv & gen/LambdaGPUCoreAXI4_firtool.sv ==="
-	@grep -nE "^module |PipedTileCore u_core" gen/LambdaMesh2x2_firtool.sv
-	@grep -nE "^module |PipedTileCore u_core|SplitToAXI4Bridge u_axi4" gen/LambdaGPUCoreAXI4_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --verification-flavor=if-else-fatal gen/LambdaMesh2x2SoC.fir -o gen/LambdaMesh2x2SoC_firtool.sv
+	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2SoC_firtool.sv ==="
+	@grep -nE "^module |PipedTileCore u_core|SplitToAXI4Bridge u_axi|AXI4Mux4 u_mux4|AXI4LiteCSR u_csr" gen/LambdaMesh2x2SoC_firtool.sv
 
 verilator: firtool
 	verilator --cc --exe --build -j 0 --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_core gen/PipedTileCore_firtool.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
@@ -24,6 +24,24 @@ verilator: firtool
 	./sim/obj_v2_mesh/VLambdaMesh2x2
 	verilator --cc --exe --build -j 0 --top-module LambdaGPUCoreAXI4 --prefix VLambdaGPUCoreAXI4 --Mdir sim/obj_v2_axi4 gen/LambdaGPUCoreAXI4_firtool.sv sim/tb_core_axi4.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
 	./sim/obj_v2_axi4/VLambdaGPUCoreAXI4
+	verilator --cc --exe --build -j 0 --top-module LambdaMesh2x2SoC --prefix VLambdaMesh2x2SoC --Mdir sim/obj_v2_soc gen/LambdaMesh2x2SoC_firtool.sv sim/tb_mesh_soc.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
+	./sim/obj_v2_soc/VLambdaMesh2x2SoC
+
+cec: gen
+	@echo "=== Live Z3 CEC: Closing BF16 Wire-DAG <-> Spec Equivalence Gap (ALL 2^32 Inputs!) ==="
+	@set -e; for f in CEC_BF16Mul_wire_vs_spec CEC_BF16Add_wire_vs_spec CEC_VALU_opt; do \
+	  res=$$(z3 gen/$$f.smt2 | head -n 1); \
+	  echo "  [POS] z3 gen/$$f.smt2 -> $$res"; \
+	  if [ "$$res" != "unsat" ]; then echo "[FAIL] CEC $$f returned $$res (expected unsat)!"; exit 1; fi; \
+	done
+	@res=$$(z3 gen/Mutant_CEC_BF16Mul_bug.smt2 | head -n 1); \
+	  echo "  [NEG] z3 gen/Mutant_CEC_BF16Mul_bug.smt2 -> $$res (mutant bug caught!)"; \
+	  if [ "$$res" != "sat" ]; then echo "[FAIL] Mutant returned $$res (expected sat)!"; exit 1; fi
+	@echo "=== ALL 3 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
+
+pnr: gen
+	chmod +x scripts/pnr_ecp5.sh
+	./scripts/pnr_ecp5.sh
 
 verilator-direct: gen
 	verilator --cc --exe --build -j 0 --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_direct_core gen/PipedTileCore.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC

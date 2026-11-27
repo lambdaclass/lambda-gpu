@@ -46,7 +46,16 @@ def valuExpr (opcode : HExpr (.bv 8)) (a b c : HExpr (.bv 32)) : HExpr (.bv 32) 
     (opcode === .litBV Op.V_MIN,  .mux isSlt a b),
     (opcode === .litBV Op.V_MAX,  .mux isSlt b a),
     (opcode === .litBV Op.V_MOV,  a),
-    (opcode === .litBV Op.V_SEL,  .mux cNZ a b)
+    (opcode === .litBV Op.V_SEL,  .mux cNZ a b),
+    (opcode === .litBV Op.V_BF16_RELU,
+      .mux (HExpr.bvSlice a 15 1 === .litBV 1#1) (.litBV 0#32) (HExpr.bvZext (HExpr.bvSlice a 0 16) 32)),
+    (opcode === .litBV Op.V_BF16_MAX,
+      let sA := HExpr.bvSlice a 15 1 === .litBV 1#1
+      let sB := HExpr.bvSlice b 15 1 === .litBV 1#1
+      let mA := HExpr.bvSlice a 0 15
+      let mB := HExpr.bvSlice b 0 15
+      let aGeB := .mux (.bXor sA sB) (~~~sA) (.mux (~~~sA) (~~~(HExpr.bvUlt mA mB)) (HExpr.bvUlt mA mB))
+      HExpr.bvZext (HExpr.bvSlice (.mux aGeB a b) 0 16) 32)
   ] (.litBV (0#32))
 
 /-- Synthesizable 32-bit Scalar ALU (`Op.S_ADD .. Op.S_CMP_LT`). -/

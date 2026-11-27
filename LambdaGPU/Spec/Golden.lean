@@ -200,8 +200,8 @@ def stepWarp (st : CoreState) (wid : Nat) : CoreState :=
       else acc
     ) { w with pc := nextPc }
     { st with warps := st.warps.set! wid w', cycles := st.cycles + 1 }
-  -- Vector ALU (0x20..0x2F)
-  else if op.toNat >= 0x20 && op.toNat <= 0x2F then
+  -- Vector ALU (0x20..0x2F, plus BF16 vector epilogue ops 0x35..0x36)
+  else if (op.toNat >= 0x20 && op.toNat <= 0x2F) || op == Op.V_BF16_RELU || op == Op.V_BF16_MAX then
     let w' := (List.range st.cfg.numLanes).foldl (fun acc lane =>
       if laneActive active lane then
         let a := readOpnd w st.cycles lane ins.src0

@@ -61,6 +61,7 @@
               verilator
               iverilog
               yosys
+              z3
               python3
             ];
             shellHook = ''

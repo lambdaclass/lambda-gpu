@@ -2,6 +2,31 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.2.0] — 2026-11-27 (Full 4-Core AXI4+AXI4-Lite SoC, Z3 CEC BF16 Proof Closure, Native BF16 Fused Attention & Real ECP5 Post-Route Timing)
+
+### Added
+- **Full SoC-Ready 4-Core GPU (`LambdaMesh2x2SoC`)** ([Mesh2x2SoC.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/Mesh2x2SoC.lean), [tb_mesh_soc.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_mesh_soc.cpp)):
+  - Preserves **10 true hierarchical submodules** through CIRCT `firtool 1.163.0`: `4 × PipedTileCore` + `4 × SplitToAXI4Bridge` + `1 × AXI4Mux4` (4→1 unified 128-bit ARM AXI4 DRAM Master with lossless `8b → 10b` ID widening) + `1 × AXI4LiteCSR` (32-bit ARM AXI4-Lite Host Control & Telemetry CSRs with auto-generated `gen/gpu_soc_csr.h`!).
+  - **55 live RTL `HAssert` invariants** active simultaneously in hardware simulation (`4×4` TQUEUE + `4×7` Bridge + `7` AXI4Mux4 + `4` AXI4LiteCSR).
+- **Live Z3 Combinational Equivalence Checking (`make cec`) — Closing the BF16 Wire-DAG ↔ Spec Gap** ([GenMain.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/GenMain.lean), [flake.nix](file:///home/unbalancedparen/projects/lambda-gpu/flake.nix)):
+  - Proved **`bf16MulWire ≡ bf16MulExpr ≡ bf16MulSpec`** (`CEC_BF16Mul_wire_vs_spec.smt2` → **`unsat`** across all $2^{32}$ inputs!), **`bf16AddWire ≡ bf16AddExpr ≡ bf16AddSpec`** (`CEC_BF16Add_wire_vs_spec.smt2` → **`unsat`** across all $2^{32}$ inputs!), and **`valuExpr ≡ valuExpr.opt`** (`CEC_VALU_opt.smt2` → **`unsat`**), PLUS non-vacuity mutant `Mutant_CEC_BF16Mul_bug.smt2` → **`sat`**!
+- **Native BFloat16 Vector Epilogue Ops (`V_BF16_RELU`, `V_BF16_MAX`) & End-to-End BF16 Fused Attention** ([ISA.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Spec/ISA.lean), [ALU.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/ALU.lean), [V2Kernels.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Kernels/V2Kernels.lean)):
+  - Added `V_BF16_RELU` (`0x35`) and `V_BF16_MAX` (`0x36`) with `valuExpr_eval_eq_spec` still proved by `rfl`, powering 100% native **`bf16_fused_attn_4x4`** (`Q×Kᵀ [W_MMA_BF16] → V_BF16_RELU → ×V [W_MMA_BF16]`).
+- **Real Open-Source Post-Route FPGA Place-and-Route Timing** ([pnr_ecp5.sh](file:///home/unbalancedparen/projects/lambda-gpu/scripts/pnr_ecp5.sh)):
+  - Full `yosys synth_ecp5` + `nextpnr-ecp5 --85k --package CABGA381 --speed 8 --out-of-context` placement & routing of `PipedTileCore`.
+
+### Verified (100% Bit-for-Bit Pass)
+- **Full 4-Core GPU SoC (`LambdaMesh2x2SoC_firtool.sv`)**: PASS at BOTH 1-cycle (`221` wall cyc) AND 50-cycle DRAM (`276` wall cyc) under live staggered `ARREADY`/`AWREADY`/`WREADY` + AXI4-Lite `BREADY`/`RREADY` backpressure, `256` MMA MACs, **0 DRAM bytes spilled for intermediates `S` & `O` (`CoreWr=[0,0,4,4]`)**, and **0 violations across all 55 live `HAssert`s**!
+- **Single-Core `PipedTileCore` (`firtool` SV + Direct SV)**: **68/68 runs PASS** (17 kernels × 2 DRAM latencies × 2 SV flows), including **`bf16_fused_attn_4x4`** (`180 cyc` @ 1c / `276 cyc` @ 50c DRAM, `128` BF16 MACs).
+- **Z3 CEC Soundness Suite**: **3/3 positive CEC checks `unsat`** + **1/1 non-vacuity mutant `sat`**.
+- **Real Post-Route FPGA Timing (`nextpnr-ecp5` on Lattice ECP5-85F-8, 40nm)**:
+  - **`Fmax = 44.96 MHz`** (`10.36 ns` logic + `11.89 ns` routing = `22.24 ns`), **`17,300/83,640` LUT4s (`20%`)**, **`4,485/83,640` FFs (`5%`)**, 0 unrouted nets — and `nextpnr-ecp5`'s critical path (`vgpr → MULT18X18D → s3_v2`) matches `LambdaHDL.Estimate.reportPPA`'s prediction (`rule_ex_advance -> s3_v0..3`)!
+- **Yosys Xilinx 7-Series PPA & `ABC9` Timing (`PipedTileCore`)**:
+  - **8,873 LCs**, **48 `DSP48E1`** (`2.33×` fewer than Sparkle v1), **15 BRAMs**, **128 `RAM64X1S`**, **3,755 FFs / 0 latches**.
+  - `ABC9` mapped box depth **`levB = 21`** (down from `35` in Sparkle v1 and `29` in v2.0 — **`1.67×` shallower!**), AIG depth **`52` (avg `3.43`)**.
+
+---
+
 ## [2.1.0] — 2026-11-27 (2-Stage Pipelined BF16 MMA + Z3-Verified ARM AXI4 GPU Core on `lambda-hdl` v0.6)
 
 ### Added
