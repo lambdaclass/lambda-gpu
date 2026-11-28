@@ -1,7 +1,7 @@
 .lake/
 build/
 gen/
-sim/obj_*/
+sim/obj_*
 sim/*.vcd
 sim/*.vvp
 *.sv.tmp

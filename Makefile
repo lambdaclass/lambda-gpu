@@ -1,4 +1,4 @@
-.PHONY: all proofs gen firtool verilator verilator-direct cec bmc lec arcilator audit bug-inject yosys pnr clean
+.PHONY: all proofs gen firtool verilator verilator-direct cec bmc lec arcilator arcilator-bench audit bug-inject yosys pnr clean
 
 all: proofs gen firtool verilator cec bmc lec arcilator audit bug-inject
 
@@ -69,12 +69,23 @@ lec: firtool
 	fi
 
 arcilator: gen
-	@echo "=== CIRCT arcilator LLVM IR Compilation (Single Core + Full 4-Core SoC) ==="
+	@echo "=== CIRCT arcilator LLVM IR Compilation & Native C++ Execution (Single Core + Full 4-Core SoC) ==="
 	@set -e; for d in PipedTileCore LambdaMesh2x2SoC; do \
 	  firtool --format=fir --ir-hw --disable-all-randomization gen/$$d.fir -o gen/$${d}_hw.mlir; \
 	  arcilator gen/$${d}_hw.mlir --emit-llvm -o gen/$${d}_arc.ll; \
 	  echo "  [ARC PASS] $$d -> FIRRTL -> HW MLIR -> arcilator LLVM IR ($$(wc -l < gen/$${d}_arc.ll) lines)"; \
 	done
+	arcilator gen/PipedTileCore_hw.mlir --state-file=gen/PipedTileCore_arc.json --no-runtime --emit-llvm -o gen/PipedTileCore_arc_bench.ll
+	python3 scripts/gen_arc_header.py gen/PipedTileCore_arc.json gen/PipedTileCore_arc.h
+	sed 's/nocreateundeforpoison //g' gen/PipedTileCore_arc_bench.ll > gen/PipedTileCore_arc_llvm21.ll
+	clang++ -O3 -Wno-override-module gen/PipedTileCore_arc_llvm21.ll sim/tb_arcilator.cpp -o sim/obj_v2_arc_core
+	./sim/obj_v2_arc_core
+
+arcilator-bench: firtool arcilator
+	verilator --cc --exe --build -j 0 -CFLAGS "-O3" --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_core_o3 gen/PipedTileCore_firtool.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC >/dev/null
+	@echo "=== Head-to-Head Simulator Throughput Benchmark (100x Full 20-Kernel Suite = 650,000 Cycles) ==="
+	@./sim/obj_v2_core_o3/VPipedTileCore --bench 100 | grep VERILATOR
+	@./sim/obj_v2_arc_core --bench 100
 
 pnr: gen
 	chmod +x scripts/pnr_ecp5.sh

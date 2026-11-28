@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <vector>
 #include <verilated.h>
@@ -283,6 +284,24 @@ static int run_suite(int dram_latency) {
 
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    int iters = (argc > 2) ? std::atoi(argv[2]) : 25;
+    uint64_t total_cycles = 0;
+    auto b0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) {
+      for (int i = 0; i < kNumV2Tests; ++i) {
+        auto st = run_kernel(*kAllV2Tests[i], 1);
+        if (!st.pass) return 1;
+        total_cycles += st.cycles + kAllV2Tests[i]->imem_len + 3;
+      }
+    }
+    auto b1 = std::chrono::steady_clock::now();
+    double bms = std::chrono::duration<double, std::milli>(b1 - b0).count();
+    double bkcps = (bms > 0.0) ? (static_cast<double>(total_cycles) / bms) : 0.0;
+    std::printf("  [VERILATOR BENCH %dx] %llu cycles in %.2f ms -> %.1f kCycles/sec (%.3f MHz sim)\n",
+                iters, static_cast<unsigned long long>(total_cycles), bms, bkcps, bkcps / 1000.0);
+    return 0;
+  }
   int fails = 0;
   fails += run_suite(1);
   fails += run_suite(50);

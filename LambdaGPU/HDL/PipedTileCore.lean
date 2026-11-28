@@ -197,6 +197,15 @@ private def declRegsS25 : ModuleM Unit := do
   let _ ← reg (ty := .bv 32) "s25_dp1" 0#32
   let _ ← reg (ty := .bv 32) "s25_dp2" 0#32
   let _ ← reg (ty := .bv 32) "s25_dp3" 0#32
+  -- v2.7 ECP5 timing-closure registers (EX0 -> EX1): split BF16Add Stage 1, pre-compute EXP2/RCP & EA
+  for i in [:4] do
+    let _ ← reg (ty := .bit)   s!"s25_bfa{i}_fsel" false
+    let _ ← reg (ty := .bv 16) s!"s25_bfa{i}_fout" 0#16
+    let _ ← reg (ty := .bv 1)  s!"s25_bfa{i}_sbig" 0#1
+    let _ ← reg (ty := .bv 8)  s!"s25_bfa{i}_ebig" 0#8
+    let _ ← reg (ty := .bv 9)  s!"s25_bfa{i}_sub"  0#9
+    let _ ← reg (ty := .bv 16) s!"s25_vspec{i}"    0#16
+    let _ ← reg (ty := .bv 16) s!"s25_ea{i}"       0#16
 
 private def declRegsB : ModuleM Unit := do
   -- Stage 3 regs
@@ -259,6 +268,17 @@ private def declRegsC : ModuleM Unit := do
   let _ ← reg (ty := .bit) "mma_slot_a" false
   let _ ← reg (ty := .bit) "mma_slot_b" false
   let _ ← reg (ty := .bv 2) "mma_bar" 1#2
+  -- Stage M0B pipeline registers (cuts 32-entry TQUEUE mux cleanly BEFORE MULT18X18D!)
+  let _ ← reg (ty := .bit) "mma_r_valid" false
+  let _ ← reg (ty := .bit) "mma_r_done" false
+  let _ ← reg (ty := .bv 2) "mma_r_row" 0#2
+  let _ ← reg (ty := .bv 2) "mma_r_mode" 0#2
+  let _ ← reg (ty := .bv 2) "mma_r_bar" 1#2
+  let _ ← reg (ty := .bv 32) "mma_r_a" 0#32
+  let _ ← reg (ty := .bv 32) "mma_r_b0" 0#32
+  let _ ← reg (ty := .bv 32) "mma_r_b1" 0#32
+  let _ ← reg (ty := .bv 32) "mma_r_b2" 0#32
+  let _ ← reg (ty := .bv 32) "mma_r_b3" 0#32
   -- Stage M1 pipeline registers (splits bf16MulToFp32 -> bf16Add/fp32Add cleanly in half!)
   let _ ← reg (ty := .bit) "mma_p_valid" false
   let _ ← reg (ty := .bit) "mma_p_done" false
@@ -273,7 +293,7 @@ private def declRegsC : ModuleM Unit := do
   let _ ← reg (ty := .bv 32) "mma_p_fp1" 0#32
   let _ ← reg (ty := .bv 32) "mma_p_fp2" 0#32
   let _ ← reg (ty := .bv 32) "mma_p_fp3" 0#32
-  -- Stage M2 pipeline registers (splits fp32Add into Align+Add/Sub [M1] -> CLZ+Norm+WB [M2], STILL zero RAW hazard!)
+  -- Stage M2 pipeline registers (splits BOTH bf16Add & fp32Add across M1 -> M2, STILL zero RAW hazard!)
   let _ ← reg (ty := .bit) "mma_p2_valid" false
   let _ ← reg (ty := .bit) "mma_p2_done" false
   let _ ← reg (ty := .bv 2) "mma_p2_row" 0#2
@@ -283,11 +303,12 @@ private def declRegsC : ModuleM Unit := do
   let _ ← reg (ty := .bv 32) "mma_p2_i1" 0#32
   let _ ← reg (ty := .bv 32) "mma_p2_i2" 0#32
   let _ ← reg (ty := .bv 32) "mma_p2_i3" 0#32
-  let _ ← reg (ty := .bv 16) "mma_p2_bf0" 0#16
-  let _ ← reg (ty := .bv 16) "mma_p2_bf1" 0#16
-  let _ ← reg (ty := .bv 16) "mma_p2_bf2" 0#16
-  let _ ← reg (ty := .bv 16) "mma_p2_bf3" 0#16
   for i in List.range 4 do
+    let _ ← reg (ty := .bit)     s!"mma_bf2_fsel{i}" false
+    let _ ← reg (ty := .bv 16)   s!"mma_bf2_fout{i}" 0#16
+    let _ ← reg (ty := .bv 1)    s!"mma_bf2_sbig{i}" 0#1
+    let _ ← reg (ty := .bv 8)    s!"mma_bf2_ebig{i}" 0#8
+    let _ ← reg (ty := .bv 9)    s!"mma_bf2_sub{i}"  0#9
     let _ ← reg (ty := .bit)     s!"mma_f2_zs{i}"  false
     let _ ← reg (ty := .bv 32)   s!"mma_f2_zo{i}"  0#32
     let _ ← reg (ty := .bv 1)    s!"mma_f2_sb{i}"  0#1
@@ -379,7 +400,7 @@ private def declStage01 : ModuleM Unit := do
   let dIsSend := dOp === .litBV Op.TILE_SEND
   let dIsLsu  := (dOp === .litBV Op.LDG) ||| (dOp === .litBV Op.STG)
 
-  let mmaAnyBusy  ← wire "mma_any_busy"   (bitRef "mma_busy" ||| bitRef "mma_p_valid" ||| bitRef "mma_p2_valid")
+  let mmaAnyBusy  ← wire "mma_any_busy"   (bitRef "mma_busy" ||| bitRef "mma_r_valid" ||| bitRef "mma_p_valid" ||| bitRef "mma_p2_valid")
   let dmaBlocked  ← wire "d_dma_blocked"  (dIsDma &&& (bitRef "dma_busy" ||| pipeIsDma ||| bitRef "lsu_busy" ||| pipeIsLsu ||| .mux (bvBit dDst 0) q1Full q0Full))
   let mmaBlocked  ← wire "d_mma_blocked"  (dIsMma &&& (mmaAnyBusy ||| pipeIsMma ||| q0Empty ||| q1Empty))
   let tmemBlocked ← wire "d_tmem_blocked" ((dIsTClr ||| dIsTMov ||| dIsSend) &&& (mmaAnyBusy ||| pipeIsMma ||| bitRef "noc_tx_busy" ||| pipeIsSend))
@@ -491,46 +512,68 @@ private def declExecuteA : ModuleM Unit := do
   let _ ← wire "ex0_dp1"   (dp4aDotExpr rA1 rB1)
   let _ ← wire "ex0_dp2"   (dp4aDotExpr rA2 rB2)
   let _ ← wire "ex0_dp3"   (dp4aDotExpr rA3 rB3)
+  -- v2.7 EX0 timing-balanced BF16Add Stage 1, Zero-DSP EXP2/RCP, and Effective Address precompute
+  let ex0Op := bvRef 8 "s2r_op"
+  let ex0IsBfSub ← wire "ex0_is_bfsub" (ex0Op === .litBV Op.V_BF16_SUB)
+  let ex0IsBfExp ← wire "ex0_is_bfexp" (ex0Op === .litBV Op.V_BF16_EXP2)
+  let ex0BfB (x : HExpr (.bv 32)) : HExpr (.bv 16) :=
+    .mux ex0IsBfSub (HExpr.bvSlice x 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice x 0 16)
+  let _ ← bf16AddStage1Wire "ex0_bfa0" (HExpr.bvSlice rA0 0 16) (ex0BfB rB0)
+  let _ ← bf16AddStage1Wire "ex0_bfa1" (HExpr.bvSlice rA1 0 16) (ex0BfB rB1)
+  let _ ← bf16AddStage1Wire "ex0_bfa2" (HExpr.bvSlice rA2 0 16) (ex0BfB rB2)
+  let _ ← bf16AddStage1Wire "ex0_bfa3" (HExpr.bvSlice rA3 0 16) (ex0BfB rB3)
+  let ex0Exp0 ← bf16Exp2Wire "ex0_bfe0" (HExpr.bvSlice rA0 0 16)
+  let ex0Exp1 ← bf16Exp2Wire "ex0_bfe1" (HExpr.bvSlice rA1 0 16)
+  let ex0Exp2 ← bf16Exp2Wire "ex0_bfe2" (HExpr.bvSlice rA2 0 16)
+  let ex0Exp3 ← bf16Exp2Wire "ex0_bfe3" (HExpr.bvSlice rA3 0 16)
+  let ex0Rcp0 ← bf16RcpWire  "ex0_bfr0" (HExpr.bvSlice rA0 0 16)
+  let ex0Rcp1 ← bf16RcpWire  "ex0_bfr1" (HExpr.bvSlice rA1 0 16)
+  let ex0Rcp2 ← bf16RcpWire  "ex0_bfr2" (HExpr.bvSlice rA2 0 16)
+  let ex0Rcp3 ← bf16RcpWire  "ex0_bfr3" (HExpr.bvSlice rA3 0 16)
+  let _ ← wire "ex0_vspec0" (.mux ex0IsBfExp ex0Exp0 ex0Rcp0)
+  let _ ← wire "ex0_vspec1" (.mux ex0IsBfExp ex0Exp1 ex0Rcp1)
+  let _ ← wire "ex0_vspec2" (.mux ex0IsBfExp ex0Exp2 ex0Rcp2)
+  let _ ← wire "ex0_vspec3" (.mux ex0IsBfExp ex0Exp3 ex0Rcp3)
+  let rSimm := bvRef 32 "s2r_simm16"
+  let _ ← wire "ex0_ea0" (HExpr.bvSlice (rA0 + rB0 + rSimm) 0 16)
+  let _ ← wire "ex0_ea1" (HExpr.bvSlice (rA1 + rB1 + rSimm) 0 16)
+  let _ ← wire "ex0_ea2" (HExpr.bvSlice (rA2 + rB2 + rSimm) 0 16)
+  let _ ← wire "ex0_ea3" (HExpr.bvSlice (rA3 + rB3 + rSimm) 0 16)
 
 private def declExecuteB : ModuleM Unit := do
-  -- Stage EX1: ZERO multipliers! Consumes registered products `s25_smul`, `s25_vmul0..3`, `s25_dp0..3`
+  -- Stage EX1: ZERO multipliers, ZERO BF16Add Stage 1, ZERO EXP2/RCP, ZERO EA adders!
   let s25OpW := bvRef 8 "s25_op"
   let opA0 := bvRef 32 "s25_a0"; let opA1 := bvRef 32 "s25_a1"; let opA2 := bvRef 32 "s25_a2"; let opA3 := bvRef 32 "s25_a3"
   let opB0 := bvRef 32 "s25_b0"; let opB1 := bvRef 32 "s25_b1"; let opB2 := bvRef 32 "s25_b2"; let opB3 := bvRef 32 "s25_b3"
   let opC0 := bvRef 32 "s25_c0"; let opC1 := bvRef 32 "s25_c1"; let opC2 := bvRef 32 "s25_c2"; let opC3 := bvRef 32 "s25_c3"
   let s25Act := bvRef 4 "s25_active"
 
-  let isBfSub ← wire "ex_is_bfsub" (s25OpW === .litBV Op.V_BF16_SUB)
-  let bfA0 := HExpr.bvSlice opA0 0 16; let bfB0 := .mux isBfSub (HExpr.bvSlice opB0 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB0 0 16)
-  let bfA1 := HExpr.bvSlice opA1 0 16; let bfB1 := .mux isBfSub (HExpr.bvSlice opB1 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB1 0 16)
-  let bfA2 := HExpr.bvSlice opA2 0 16; let bfB2 := .mux isBfSub (HExpr.bvSlice opB2 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB2 0 16)
-  let bfA3 := HExpr.bvSlice opA3 0 16; let bfB3 := .mux isBfSub (HExpr.bvSlice opB3 0 16 ^^^ .litBV 0x8000#16) (HExpr.bvSlice opB3 0 16)
+  let mkBfaMid (i : Nat) : BF16AddMid :=
+    { fastSel := bitRef   s!"s25_bfa{i}_fsel"
+      fastOut := bvRef 16 s!"s25_bfa{i}_fout"
+      sBig    := bvRef 1  s!"s25_bfa{i}_sbig"
+      eBig    := bvRef 8  s!"s25_bfa{i}_ebig"
+      sub     := bvRef 9  s!"s25_bfa{i}_sub" }
+  let bfAdd0 ← bf16AddStage2Wire "vbfa0" (mkBfaMid 0)
+  let bfAdd1 ← bf16AddStage2Wire "vbfa1" (mkBfaMid 1)
+  let bfAdd2 ← bf16AddStage2Wire "vbfa2" (mkBfaMid 2)
+  let bfAdd3 ← bf16AddStage2Wire "vbfa3" (mkBfaMid 3)
 
-  let bfAdd0 ← bf16AddWire "vbfa0" bfA0 bfB0
-  let bfAdd1 ← bf16AddWire "vbfa1" bfA1 bfB1
-  let bfAdd2 ← bf16AddWire "vbfa2" bfA2 bfB2
-  let bfAdd3 ← bf16AddWire "vbfa3" bfA3 bfB3
-
+  let bfA0 := HExpr.bvSlice opA0 0 16; let bfA1 := HExpr.bvSlice opA1 0 16
+  let bfA2 := HExpr.bvSlice opA2 0 16; let bfA3 := HExpr.bvSlice opA3 0 16
   let bfMul0 ← bf16MulFromProdWire "vbfm0" bfA0 (HExpr.bvSlice opB0 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul0") 0 16)
   let bfMul1 ← bf16MulFromProdWire "vbfm1" bfA1 (HExpr.bvSlice opB1 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul1") 0 16)
   let bfMul2 ← bf16MulFromProdWire "vbfm2" bfA2 (HExpr.bvSlice opB2 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul2") 0 16)
   let bfMul3 ← bf16MulFromProdWire "vbfm3" bfA3 (HExpr.bvSlice opB3 0 16) (HExpr.bvSlice (bvRef 32 "s25_vmul3") 0 16)
 
-  let bfExp0 ← bf16Exp2Wire "vbfe0" bfA0
-  let bfExp1 ← bf16Exp2Wire "vbfe1" bfA1
-  let bfExp2 ← bf16Exp2Wire "vbfe2" bfA2
-  let bfExp3 ← bf16Exp2Wire "vbfe3" bfA3
-
-  let bfRcp0 ← bf16RcpWire "vbfr0" bfA0
-  let bfRcp1 ← bf16RcpWire "vbfr1" bfA1
-  let bfRcp2 ← bf16RcpWire "vbfr2" bfA2
-  let bfRcp3 ← bf16RcpWire "vbfr3" bfA3
+  let bfSpec0 := bvRef 16 "s25_vspec0"; let bfSpec1 := bvRef 16 "s25_vspec1"
+  let bfSpec2 := bvRef 16 "s25_vspec2"; let bfSpec3 := bvRef 16 "s25_vspec3"
 
   let saluRes ← wire "ex_salu" (saluFromMulExpr s25OpW (bvRef 32 "s25_sc_a") (bvRef 32 "s25_sc_b") (bvRef 32 "s25_smul"))
-  let valu0 ← wire "ex_valu0" (valuFromMulExpr s25OpW opA0 opB0 opC0 (bvRef 32 "s25_vmul0") (bvRef 32 "s25_dp0") bfExp0 bfRcp0 bfAdd0 bfMul0)
-  let valu1 ← wire "ex_valu1" (valuFromMulExpr s25OpW opA1 opB1 opC1 (bvRef 32 "s25_vmul1") (bvRef 32 "s25_dp1") bfExp1 bfRcp1 bfAdd1 bfMul1)
-  let valu2 ← wire "ex_valu2" (valuFromMulExpr s25OpW opA2 opB2 opC2 (bvRef 32 "s25_vmul2") (bvRef 32 "s25_dp2") bfExp2 bfRcp2 bfAdd2 bfMul2)
-  let valu3 ← wire "ex_valu3" (valuFromMulExpr s25OpW opA3 opB3 opC3 (bvRef 32 "s25_vmul3") (bvRef 32 "s25_dp3") bfExp3 bfRcp3 bfAdd3 bfMul3)
+  let valu0 ← wire "ex_valu0" (valuFromMulExpr s25OpW opA0 opB0 opC0 (bvRef 32 "s25_vmul0") (bvRef 32 "s25_dp0") bfSpec0 bfSpec0 bfAdd0 bfMul0)
+  let valu1 ← wire "ex_valu1" (valuFromMulExpr s25OpW opA1 opB1 opC1 (bvRef 32 "s25_vmul1") (bvRef 32 "s25_dp1") bfSpec1 bfSpec1 bfAdd1 bfMul1)
+  let valu2 ← wire "ex_valu2" (valuFromMulExpr s25OpW opA2 opB2 opC2 (bvRef 32 "s25_vmul2") (bvRef 32 "s25_dp2") bfSpec2 bfSpec2 bfAdd2 bfMul2)
+  let valu3 ← wire "ex_valu3" (valuFromMulExpr s25OpW opA3 opB3 opC3 (bvRef 32 "s25_vmul3") (bvRef 32 "s25_dp3") bfSpec3 bfSpec3 bfAdd3 bfMul3)
 
   let shflMode := HExpr.bvSlice (bvRef 16 "s25_imm16") 0 2
   let shfl0 ← wire "ex_shfl0" (shflLaneVal 0 shflMode (HExpr.bvSlice opB0 0 2) opA0 opA1 opA2 opA3)
@@ -554,11 +597,10 @@ private def declExecuteB : ModuleM Unit := do
       (HExpr.bvCat (bitToBV1 (cmpBit opA2 opB2 2))
         (HExpr.bvCat (bitToBV1 (cmpBit opA1 opB1 1)) (bitToBV1 (cmpBit opA0 opB0 0)))))
 
-  let simm := bvRef 32 "s25_simm16"
-  let ea0 ← wire "ex_ea0" (HExpr.bvSlice (opA0 + opB0 + simm) 0 16)
-  let ea1 ← wire "ex_ea1" (HExpr.bvSlice (opA1 + opB1 + simm) 0 16)
-  let ea2 ← wire "ex_ea2" (HExpr.bvSlice (opA2 + opB2 + simm) 0 16)
-  let ea3 ← wire "ex_ea3" (HExpr.bvSlice (opA3 + opB3 + simm) 0 16)
+  let ea0 ← wire "ex_ea0" (bvRef 16 "s25_ea0")
+  let ea1 ← wire "ex_ea1" (bvRef 16 "s25_ea1")
+  let ea2 ← wire "ex_ea2" (bvRef 16 "s25_ea2")
+  let ea3 ← wire "ex_ea3" (bvRef 16 "s25_ea3")
 
   -- 4-bank SMEM syncBRAMs
   let exIsSts ← wire "ex_is_sts" (bitRef "s25_fire" &&& (s25OpW === .litBV Op.STS))
@@ -681,28 +723,32 @@ private def declEngines : ModuleM Unit := do
   let mmaK    := HExpr.bvSlice mmaStep 2 2
   let mmaRow  := HExpr.bvSlice mmaStep 0 2
 
-  -- Stage M0: Broadcast scalar A[row, k] and read row B[k, 0..3], then multiply ONLY
+  -- Stage M0A: Read scalar A[row, k] and row B[k, 0..3] from TQUEUEs -> register into `mma_r_*`
   let aIdx5 : HExpr (.bv 5) := q0Base + HExpr.bvCat (.litBV 0#1) (HExpr.bvCat mmaRow mmaK)
   let bBase5 : HExpr (.bv 5) := q1Base + HExpr.bvCat (.litBV 0#1) (HExpr.bvCat mmaK (.litBV 0#2))
-  let aScalar ← wire "mma_a_sc" (.vecIdx (by omega) q0Mem aIdx5)
-  let bC0 ← wire "mma_b_c0" (.vecIdx (by omega) q1Mem bBase5)
-  let bC1 ← wire "mma_b_c1" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 1#5))
-  let bC2 ← wire "mma_b_c2" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 2#5))
-  let bC3 ← wire "mma_b_c3" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 3#5))
+  let _ ← wire "mma_a_sc" (.vecIdx (by omega) q0Mem aIdx5)
+  let _ ← wire "mma_b_c0" (.vecIdx (by omega) q1Mem bBase5)
+  let _ ← wire "mma_b_c1" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 1#5))
+  let _ ← wire "mma_b_c2" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 2#5))
+  let _ ← wire "mma_b_c3" (.vecIdx (by omega) q1Mem (bBase5 + .litBV 3#5))
 
-  let _ ← wire "mma_mul_i0" (aScalar * bC0)
-  let _ ← wire "mma_mul_i1" (aScalar * bC1)
-  let _ ← wire "mma_mul_i2" (aScalar * bC2)
-  let _ ← wire "mma_mul_i3" (aScalar * bC3)
+  -- Stage M0B: Pure FF (`mma_r_*`) -> MULT18X18D + parallel-speculative BF16->FP32 pack (ZERO TQUEUE mux!)
+  let rA  := bvRef 32 "mma_r_a"
+  let rB0 := bvRef 32 "mma_r_b0"; let rB1 := bvRef 32 "mma_r_b1"
+  let rB2 := bvRef 32 "mma_r_b2"; let rB3 := bvRef 32 "mma_r_b3"
+  let _ ← wire "mma_mul_i0" (rA * rB0)
+  let _ ← wire "mma_mul_i1" (rA * rB1)
+  let _ ← wire "mma_mul_i2" (rA * rB2)
+  let _ ← wire "mma_mul_i3" (rA * rB3)
 
   -- Shared widening BF16 x BF16 -> FP32 multipliers (top 16 bits proved identical to bf16MulSpec: ZERO extra DSPs!)
-  let a16 := HExpr.bvSlice aScalar 0 16
-  let _ ← bf16MulToFp32Wire "bfm_c0" a16 (HExpr.bvSlice bC0 0 16)
-  let _ ← bf16MulToFp32Wire "bfm_c1" a16 (HExpr.bvSlice bC1 0 16)
-  let _ ← bf16MulToFp32Wire "bfm_c2" a16 (HExpr.bvSlice bC2 0 16)
-  let _ ← bf16MulToFp32Wire "bfm_c3" a16 (HExpr.bvSlice bC3 0 16)
+  let a16 := HExpr.bvSlice rA 0 16
+  let _ ← bf16MulToFp32Wire "bfm_c0" a16 (HExpr.bvSlice rB0 0 16)
+  let _ ← bf16MulToFp32Wire "bfm_c1" a16 (HExpr.bvSlice rB1 0 16)
+  let _ ← bf16MulToFp32Wire "bfm_c2" a16 (HExpr.bvSlice rB2 0 16)
+  let _ ← bf16MulToFp32Wire "bfm_c3" a16 (HExpr.bvSlice rB3 0 16)
 
-  -- Stage M1: Read tmem0[mma_p_row, 0..3], INT32 add, BF16 add, and FP32 Stage 1 (Align + 25b Add/Sub)
+  -- Stage M1: Read tmem0[mma_p_row, 0..3], INT32 add, BF16 Stage 1, and FP32 Stage 1 (Align + Add/Sub)
   let pRow4 : HExpr (.bv 4) := HExpr.bvCat (bvRef 2 "mma_p_row") (.litBV 0#2)
   let acc0 ← wire "mma_acc0" (.vecIdx (by omega) tmemV pRow4)
   let acc1 ← wire "mma_acc1" (.vecIdx (by omega) tmemV (pRow4 + .litBV 1#4))
@@ -714,17 +760,27 @@ private def declEngines : ModuleM Unit := do
   let _ ← wire "mma_i2" (acc2 + bvRef 32 "mma_p_i2")
   let _ ← wire "mma_i3" (acc3 + bvRef 32 "mma_p_i3")
 
-  let _ ← bf16AddWire "bfa_c0" (HExpr.bvSlice (bvRef 32 "mma_p_fp0") 16 16) (HExpr.bvSlice acc0 0 16)
-  let _ ← bf16AddWire "bfa_c1" (HExpr.bvSlice (bvRef 32 "mma_p_fp1") 16 16) (HExpr.bvSlice acc1 0 16)
-  let _ ← bf16AddWire "bfa_c2" (HExpr.bvSlice (bvRef 32 "mma_p_fp2") 16 16) (HExpr.bvSlice acc2 0 16)
-  let _ ← bf16AddWire "bfa_c3" (HExpr.bvSlice (bvRef 32 "mma_p_fp3") 16 16) (HExpr.bvSlice acc3 0 16)
+  let _ ← bf16AddStage1Wire "bfa1_c0" (HExpr.bvSlice (bvRef 32 "mma_p_fp0") 16 16) (HExpr.bvSlice acc0 0 16)
+  let _ ← bf16AddStage1Wire "bfa1_c1" (HExpr.bvSlice (bvRef 32 "mma_p_fp1") 16 16) (HExpr.bvSlice acc1 0 16)
+  let _ ← bf16AddStage1Wire "bfa1_c2" (HExpr.bvSlice (bvRef 32 "mma_p_fp2") 16 16) (HExpr.bvSlice acc2 0 16)
+  let _ ← bf16AddStage1Wire "bfa1_c3" (HExpr.bvSlice (bvRef 32 "mma_p_fp3") 16 16) (HExpr.bvSlice acc3 0 16)
 
   let _ ← fp32AddStage1Wire "fp1_c0" (bvRef 32 "mma_p_fp0") acc0
   let _ ← fp32AddStage1Wire "fp1_c1" (bvRef 32 "mma_p_fp1") acc1
   let _ ← fp32AddStage1Wire "fp1_c2" (bvRef 32 "mma_p_fp2") acc2
   let _ ← fp32AddStage1Wire "fp1_c3" (bvRef 32 "mma_p_fp3") acc3
 
-  -- Stage M2: FP32 Stage 2 (balanced CLZ + Normalize + Pack) & final INT32/BF16/FP32 mux -> tmem0
+  -- Stage M2: BF16 Stage 2 + FP32 Stage 2 (balanced CLZ + Normalize + Pack) & final INT32/BF16/FP32 mux -> tmem0
+  let mkBfMid (i : Nat) : BF16AddMid :=
+    { fastSel := bitRef   s!"mma_bf2_fsel{i}"
+      fastOut := bvRef 16 s!"mma_bf2_fout{i}"
+      sBig    := bvRef 1  s!"mma_bf2_sbig{i}"
+      eBig    := bvRef 8  s!"mma_bf2_ebig{i}"
+      sub     := bvRef 9  s!"mma_bf2_sub{i}" }
+  let bf0 ← bf16AddStage2Wire "bfa2_c0" (mkBfMid 0)
+  let bf1 ← bf16AddStage2Wire "bfa2_c1" (mkBfMid 1)
+  let bf2 ← bf16AddStage2Wire "bfa2_c2" (mkBfMid 2)
+  let bf3 ← bf16AddStage2Wire "bfa2_c3" (mkBfMid 3)
   let mkMid (i : Nat) : FP32AddMid :=
     { zeroSel  := bitRef s!"mma_f2_zs{i}"
       zeroOut  := bvRef 32 s!"mma_f2_zo{i}"
@@ -741,10 +797,10 @@ private def declEngines : ModuleM Unit := do
   let p2Mode := bvRef 2 "mma_p2_mode"
   let isFp32 := p2Mode === .litBV 2#2
   let isBf16 := p2Mode === .litBV 1#2
-  let _ ← wire "mma_res0" (.mux isFp32 fp0 (.mux isBf16 (HExpr.bvZext (bvRef 16 "mma_p2_bf0") 32) (bvRef 32 "mma_p2_i0")))
-  let _ ← wire "mma_res1" (.mux isFp32 fp1 (.mux isBf16 (HExpr.bvZext (bvRef 16 "mma_p2_bf1") 32) (bvRef 32 "mma_p2_i1")))
-  let _ ← wire "mma_res2" (.mux isFp32 fp2 (.mux isBf16 (HExpr.bvZext (bvRef 16 "mma_p2_bf2") 32) (bvRef 32 "mma_p2_i2")))
-  let _ ← wire "mma_res3" (.mux isFp32 fp3 (.mux isBf16 (HExpr.bvZext (bvRef 16 "mma_p2_bf3") 32) (bvRef 32 "mma_p2_i3")))
+  let _ ← wire "mma_res0" (.mux isFp32 fp0 (.mux isBf16 (HExpr.bvZext bf0 32) (bvRef 32 "mma_p2_i0")))
+  let _ ← wire "mma_res1" (.mux isFp32 fp1 (.mux isBf16 (HExpr.bvZext bf1 32) (bvRef 32 "mma_p2_i1")))
+  let _ ← wire "mma_res2" (.mux isFp32 fp2 (.mux isBf16 (HExpr.bvZext bf2 32) (bvRef 32 "mma_p2_i2")))
+  let _ ← wire "mma_res3" (.mux isFp32 fp3 (.mux isBf16 (HExpr.bvZext bf3 32) (bvRef 32 "mma_p2_i3")))
 
   let txOff4 : HExpr (.bv 4) := HExpr.bvCat (bvRef 2 "noc_tx_row_r") (.litBV 0#2)
   let _ ← wire "noc_tx_d0_w" (.vecIdx (by omega) tmemV txOff4)
@@ -877,6 +933,14 @@ private def declRulesPipe : ModuleM Unit := do
     assign (⟨"s25_dp1"⟩ : RegRef (.bv 32)) (bvRef 32 "ex0_dp1")
     assign (⟨"s25_dp2"⟩ : RegRef (.bv 32)) (bvRef 32 "ex0_dp2")
     assign (⟨"s25_dp3"⟩ : RegRef (.bv 32)) (bvRef 32 "ex0_dp3")
+    for i in [:4] do
+      assign (⟨s!"s25_bfa{i}_fsel"⟩ : RegRef .bit)    (bitRef   s!"ex0_bfa{i}_fsel")
+      assign (⟨s!"s25_bfa{i}_fout"⟩ : RegRef (.bv 16)) (bvRef 16 s!"ex0_bfa{i}_fout")
+      assign (⟨s!"s25_bfa{i}_sbig"⟩ : RegRef (.bv 1))  (bvRef 1  s!"ex0_bfa{i}_sbig")
+      assign (⟨s!"s25_bfa{i}_ebig"⟩ : RegRef (.bv 8))  (bvRef 8  s!"ex0_bfa{i}_ebig")
+      assign (⟨s!"s25_bfa{i}_sub"⟩  : RegRef (.bv 9))  (bvRef 9  s!"ex0_bfa{i}_sub")
+      assign (⟨s!"s25_vspec{i}"⟩    : RegRef (.bv 16)) (bvRef 16 s!"ex0_vspec{i}")
+      assign (⟨s!"s25_ea{i}"⟩       : RegRef (.bv 16)) (bvRef 16 s!"ex0_ea{i}")
 
   whenRule "rule_ex_advance" (~~~(bitRef "s3_stall")) do
     let s25O := bvRef 8 "s25_op"
@@ -1052,12 +1116,23 @@ private def declRulesEngines : ModuleM Unit := do
   whenRule "rule_mma_m0_ctrl" (bitRef "mma_busy") do
     assign (⟨"mma_step"⟩ : RegRef (.bv 4)) (mmaStepR + .litBV 1#4)
     assign (⟨"mma_busy"⟩ : RegRef .bit) (~~~mmaIssueLast)
-  whenRule "rule_mma_m0_pipe" (bitRef "mma_busy" ||| bitRef "mma_p_valid") do
-    assign (⟨"mma_p_valid"⟩ : RegRef .bit) (bitRef "mma_busy")
-    assign (⟨"mma_p_done"⟩ : RegRef .bit) mmaIssueLast
-    assign (⟨"mma_p_row"⟩ : RegRef (.bv 2)) (HExpr.bvSlice mmaStepR 0 2)
-    assign (⟨"mma_p_mode"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_mode")
-    assign (⟨"mma_p_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_bar")
+  whenRule "rule_mma_m0a_pipe" (bitRef "mma_busy" ||| bitRef "mma_r_valid") do
+    assign (⟨"mma_r_valid"⟩ : RegRef .bit) (bitRef "mma_busy")
+    assign (⟨"mma_r_done"⟩ : RegRef .bit) mmaIssueLast
+    assign (⟨"mma_r_row"⟩ : RegRef (.bv 2)) (HExpr.bvSlice mmaStepR 0 2)
+    assign (⟨"mma_r_mode"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_mode")
+    assign (⟨"mma_r_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_bar")
+    assign (⟨"mma_r_a"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_a_sc")
+    assign (⟨"mma_r_b0"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_b_c0")
+    assign (⟨"mma_r_b1"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_b_c1")
+    assign (⟨"mma_r_b2"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_b_c2")
+    assign (⟨"mma_r_b3"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_b_c3")
+  whenRule "rule_mma_m0b_pipe" (bitRef "mma_r_valid" ||| bitRef "mma_p_valid") do
+    assign (⟨"mma_p_valid"⟩ : RegRef .bit) (bitRef "mma_r_valid")
+    assign (⟨"mma_p_done"⟩ : RegRef .bit) (bitRef "mma_r_done")
+    assign (⟨"mma_p_row"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_r_row")
+    assign (⟨"mma_p_mode"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_r_mode")
+    assign (⟨"mma_p_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "mma_r_bar")
     assign (⟨"mma_p_i0"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i0")
     assign (⟨"mma_p_i1"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i1")
     assign (⟨"mma_p_i2"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_mul_i2")
@@ -1076,11 +1151,12 @@ private def declRulesEngines : ModuleM Unit := do
     assign (⟨"mma_p2_i1"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_i1")
     assign (⟨"mma_p2_i2"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_i2")
     assign (⟨"mma_p2_i3"⟩ : RegRef (.bv 32)) (bvRef 32 "mma_i3")
-    assign (⟨"mma_p2_bf0"⟩ : RegRef (.bv 16)) (bvRef 16 "bfa_c0_out")
-    assign (⟨"mma_p2_bf1"⟩ : RegRef (.bv 16)) (bvRef 16 "bfa_c1_out")
-    assign (⟨"mma_p2_bf2"⟩ : RegRef (.bv 16)) (bvRef 16 "bfa_c2_out")
-    assign (⟨"mma_p2_bf3"⟩ : RegRef (.bv 16)) (bvRef 16 "bfa_c3_out")
     for i in List.range 4 do
+      assign (⟨s!"mma_bf2_fsel{i}"⟩ : RegRef .bit)    (bitRef   s!"bfa1_c{i}_fsel")
+      assign (⟨s!"mma_bf2_fout{i}"⟩ : RegRef (.bv 16)) (bvRef 16 s!"bfa1_c{i}_fout")
+      assign (⟨s!"mma_bf2_sbig{i}"⟩ : RegRef (.bv 1))  (bvRef 1  s!"bfa1_c{i}_sbig")
+      assign (⟨s!"mma_bf2_ebig{i}"⟩ : RegRef (.bv 8))  (bvRef 8  s!"bfa1_c{i}_ebig")
+      assign (⟨s!"mma_bf2_sub{i}"⟩  : RegRef (.bv 9))  (bvRef 9  s!"bfa1_c{i}_sub")
       assign (⟨s!"mma_f2_zs{i}"⟩  : RegRef .bit)    (bitRef s!"fp1_c{i}_zsel")
       assign (⟨s!"mma_f2_zo{i}"⟩  : RegRef (.bv 32)) (bvRef 32 s!"fp1_c{i}_zout")
       assign (⟨s!"mma_f2_sb{i}"⟩  : RegRef (.bv 1))  (bvRef 1  s!"fp1_c{i}_sbig")
@@ -1139,7 +1215,7 @@ private def declRulesEngines : ModuleM Unit := do
       assignElem (by omega) barVec bLit (barVec.get b + dP - dM)
 
 private def declAssertsAndOutputs : ModuleM Unit := do
-  output "done"             (bitRef "running" &&& bitRef "all_halted" &&& ~~~(bitRef "lsu_busy") &&& ~~~(bitRef "dma_busy") &&& ~~~(bitRef "mma_busy") &&& ~~~(bitRef "mma_p_valid") &&& ~~~(bitRef "mma_p2_valid") &&& ~~~(bitRef "noc_tx_busy") &&& (bvRef 4 "ldg_pend_mask" === .litBV 0#4))
+  output "done"             (bitRef "running" &&& bitRef "all_halted" &&& ~~~(bitRef "lsu_busy") &&& ~~~(bitRef "dma_busy") &&& ~~~(bitRef "mma_busy") &&& ~~~(bitRef "mma_r_valid") &&& ~~~(bitRef "mma_p_valid") &&& ~~~(bitRef "mma_p2_valid") &&& ~~~(bitRef "noc_tx_busy") &&& (bvRef 4 "ldg_pend_mask" === .litBV 0#4))
   output "perf_cycles_out"  (bvRef 32 "perf_cycles")
   output "perf_retired_out" (bvRef 32 "perf_retired")
   output "perf_mma_out"     (bvRef 32 "perf_mma_ops")

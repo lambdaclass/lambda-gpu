@@ -2,6 +2,33 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.7.0] — 2026-11-28 (69.88 MHz Post-Route Lattice ECP5-85F Timing Closure, 4-Stage Tensor Core, Parallel-Speculative BF16/FP32 Arithmetic & Compiled CIRCT `arcilator` C++ Execution + Benchmark)
+
+### Added
+- **Real Post-Route Lattice ECP5-85F Timing Closure (`54.15 MHz → 69.88 MHz`, `+29.0%`!) & Xilinx `ABC9` Depth Reduction (`lev = 15, levB = 19`)** ([BF16.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/BF16.lean), [PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean), [pnr_ecp5.sh](file:///home/unbalancedparen/projects/lambda-gpu/scripts/pnr_ecp5.sh)):
+  - Guided directly by `nextpnr-ecp5` routed critical path analysis across 3 measured iterations:
+    1. **EX0/EX1 Split of Vector Softmax & EA Datapath**: Split `bf16AddWire` into 2-stage `bf16AddStage1Wire` (EX0) → `bf16AddStage2Wire` (EX1), moved zero-DSP `bf16Exp2Wire` & `bf16RcpWire` (shared 16-bit `s25_vspec{0..3}`) and 3-input effective address adders (`ex0_ea{0..3}`) into Stage EX0 at **zero extra pipeline cycles** and **zero extra DSPs**.
+    2. **4-Stage Matrix Engine (`M0A [TQUEUE Mux] → M0B [Pure FF → MULT18X18D] → M1 [Align + Add/Sub] → M2 [CLZ + Norm + WB]`)**: Cut the 32-entry `tq0_mem`/`tq1_mem` mux cleanly before `MULT18X18D` (preserving 4-cycle row distance & zero RAW hazards) and split MMA `bf16Add` across `M1 → M2`.
+    3. **Parallel-Speculative Exponent & Dual-Path FP32 Aligner**: Precomputed `eUnb0/1`, `uf0/1`, `ovf0/1` in parallel with `MULT18X18D` in `bf16MulToFp32Wire` & `bf16MulFromProdWire` (replacing 4 sequential 10-bit carry chains with a single 2:1 mux!), and added a dual-path aligner (`diffAB`/`diffBA` + `shB`/`shA` in parallel with 31-bit `aGeB`) in `fp32AddStage1Wire` — ALL proved **100% bit-exact (`unsat`)** across all $2^{32}$/$2^{64}$ inputs by Z3 CEC!
+    4. Enabled timing-driven `--freq 80` in `scripts/pnr_ecp5.sh`.
+- **Native Compiled CIRCT `arcilator` C++ Verification & Head-to-Head Throughput Benchmark (`make arcilator`, `make arcilator-bench`)** ([gen_arc_header.py](file:///home/unbalancedparen/projects/lambda-gpu/scripts/gen_arc_header.py), [tb_arcilator.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_arcilator.cpp), [tb_piped_core.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_piped_core.cpp), [Makefile](file:///home/unbalancedparen/projects/lambda-gpu/Makefile)):
+  - Emits zero-overhead `ArcPipedTileCore` C++ bindings directly from `arcilator --state-file=gen/PipedTileCore_arc.json --no-runtime --emit-llvm`, compiles `PipedTileCore_arc_bench.ll` with `clang++ -O3`, and executes **ALL 40/40 λ-GPU kernel runs (20 kernels × `{1c, 50c DRAM}`)** bit-for-bit against Lean's Golden oracle — giving **3-way independent simulator cross-validation** (`Lean Golden ≡ Verilator 5.054 ≡ CIRCT arcilator LLVM IR`)!
+
+### Verified (100% Bit-for-Bit Pass)
+- **Real Post-Route FPGA Timing (`nextpnr-ecp5 --85k --package CABGA381 --speed 8 --freq 80`, 40nm Lattice ECP5)**:
+  - **`Fmax = 69.88 MHz`** (**`5.79 ns` logic + `8.52 ns` routing = `14.31 ns`** — **`+29.0%` faster than v2.5's `54.15 MHz`**, **`+55.4%` faster than v2.2's `44.96 MHz`**!), **`48/156` `MULT18X18D` (`30%`, ZERO extra DSPs!)**, **`20/208` `DP16KD` (`9%`)**, **`22,708/83,640` LUT4s (`27%`)**, **`6,872/83,640` FFs (`8%`)**.
+- **Yosys Xilinx 7-Series PPA & `ABC9` Timing (`PipedTileCore` + `TileScoreboardCtrl u_sb`)**:
+  - **11,900 LCs**, **48 `DSP48E1`** (`2.33×` fewer than Sparkle v1, 0 extra DSPs!), **15 BRAMs**, **128 `RAM64X1S`**, **5,991 FFs / 0 latches**.
+  - `ABC9` Pre-Map AIG depth **`38` (avg `2.35`)** (`2.82×` peak / **`4.74×` avg shallower** than Sparkle v1!), Mapped LUT depth **`lev = 15` (avg `1.35`), `levB = 19`** (`1.80×` peak / **`2.47×` avg shallower** than Sparkle v1!).
+- **Compiled CIRCT `arcilator` C++ Execution & Head-to-Head Benchmark vs. Verilator 5.054 (`-O3`, 100× 20-Kernel Suite = 652,600 GPU Cycles)**:
+  - **CIRCT `arcilator` (`clang++ -O3`)**: **40/40 PASS bit-for-bit** | **`652,600` cycles in `258.23 ms` → `2,527.2 kCycles/sec` (`2.527 MHz sim`)**
+  - **Verilator 5.054 (`-O3`)**: **80/80 PASS bit-for-bit** | **`652,600` cycles in `260.36 ms` → `2,506.5 kCycles/sec` (`2.507 MHz sim`)**
+- **Full 4-Core GPU SoC (`LambdaMesh2x2SoC_firtool.sv`), AXI4 Core & Formal Stack**:
+  - **4-Core SoC**: **`573` wall cyc @ 1c / `672` wall cyc @ 50c DRAM** | `AXI4 AR=8` (4× burst reduction), `AW=12, W=12, B=12` | `CoreWr=[0,0,4,8]` (0 DRAM spill) | **0/72 live `HAssert` violations** | **PASS**.
+  - **55 zero-`sorry` Lean 4 theorems** (`Audit.lean`), **5/5 bug-injection rejections**, **10/10 Z3 CEC/BMC/k-Ind `unsat` + 2/2 mutants `sat`**, **4/4 Yosys pure-I/O miter LEC PASS + 1/1 mutant rejected**.
+
+---
+
 ## [2.6.0] — 2026-11-28 (Direct Z3-Verified `TileScoreboardCtrl` Submodule Instantiation, Multi-Block Online FlashAttention-2 `4x8`, Universal End-to-End Compiler Proof & 4-Beat `ARLEN=3` AXI4 Bursts)
 
 ### Added

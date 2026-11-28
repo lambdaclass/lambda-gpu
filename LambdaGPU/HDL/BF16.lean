@@ -195,8 +195,17 @@ def bf16MulWire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16))
   let nRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.bvCat (HExpr.bvSlice eUnb 0 8) mOut)
   wire s!"{pfx}_out" (HExpr.mux (isZ ||| uf) zRes (HExpr.mux ovf iRes nRes))
 
+/-- Intermediate wires between Stage 1 (EX0) and Stage 2 (EX1) of a 2-stage pipelined BF16 adder. -/
+structure BF16AddMid where
+  fastSel : HExpr .bit
+  fastOut : HExpr (.bv 16)
+  sBig    : HExpr (.bv 1)
+  eBig    : HExpr (.bv 8)
+  sub     : HExpr (.bv 9)
+
 open LambdaHDL.Builder in
-def bf16AddWire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
+/-- Stage 1 of pipelined BF16 adder: magnitude compare, alignment shift, same-sign add & opposite-sign sub. -/
+def bf16AddStage1Wire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM BF16AddMid := do
   let eA   ← wire s!"{pfx}_ea"   (HExpr.bvSlice a 7 8)
   let eB   ← wire s!"{pfx}_eb"   (HExpr.bvSlice b 7 8)
   let aGeB ← wire s!"{pfx}_ageb" (~~~(HExpr.bvUlt (HExpr.bvSlice a 0 15) (HExpr.bvSlice b 0 15)))
@@ -219,24 +228,38 @@ def bf16AddWire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16))
     (HExpr.mux (carry &&& HExpr.bvEq eBig (HExpr.litBV 254#8))
       (HExpr.bvCat sBig (HExpr.litBV 0x7F80#15))
       (HExpr.bvCat sBig (HExpr.bvCat eAdd mAdd)))
-  -- Opposite sign
+  -- Opposite sign mantissa difference
   let sub ← wire s!"{pfx}_sub" (sigBig - shSml)
+  let eaZ := HExpr.bvEq eA (HExpr.litBV 0#8)
+  let ebZ := HExpr.bvEq eB (HExpr.litBV 0#8)
+  let sameS := HExpr.bvEq sBig sSml
+  let fastSel ← wire s!"{pfx}_fsel" (eaZ ||| ebZ ||| sameS)
+  let fastOut ← wire s!"{pfx}_fout" (HExpr.mux eaZ b (HExpr.mux ebZ a addR))
+  return { fastSel, fastOut, sBig, eBig, sub }
+
+open LambdaHDL.Builder in
+/-- Stage 2 of pipelined BF16 adder: 8-bit CLZ, normalize left-shift, exponent sub, and fast-path mux. -/
+def bf16AddStage2Wire (pfx : String) (m : BF16AddMid) : ModuleM (HExpr (.bv 16)) := do
   let lz  ← wire s!"{pfx}_lz"  (HExpr.priorityMux [
-    (HExpr.bvEq (HExpr.bvSlice sub 7 1) (HExpr.litBV 1#1), HExpr.litBV 0#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 6 1) (HExpr.litBV 1#1), HExpr.litBV 1#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 5 1) (HExpr.litBV 1#1), HExpr.litBV 2#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 4 1) (HExpr.litBV 1#1), HExpr.litBV 3#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 3 1) (HExpr.litBV 1#1), HExpr.litBV 4#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 2 1) (HExpr.litBV 1#1), HExpr.litBV 5#8),
-    (HExpr.bvEq (HExpr.bvSlice sub 1 1) (HExpr.litBV 1#1), HExpr.litBV 6#8)
+    (HExpr.bvEq (HExpr.bvSlice m.sub 7 1) (HExpr.litBV 1#1), HExpr.litBV 0#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 6 1) (HExpr.litBV 1#1), HExpr.litBV 1#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 5 1) (HExpr.litBV 1#1), HExpr.litBV 2#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 4 1) (HExpr.litBV 1#1), HExpr.litBV 3#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 3 1) (HExpr.litBV 1#1), HExpr.litBV 4#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 2 1) (HExpr.litBV 1#1), HExpr.litBV 5#8),
+    (HExpr.bvEq (HExpr.bvSlice m.sub 1 1) (HExpr.litBV 1#1), HExpr.litBV 6#8)
   ] (HExpr.litBV 7#8))
-  let norm ← wire s!"{pfx}_norm" (HExpr.bvShl sub lz)
+  let norm ← wire s!"{pfx}_norm" (HExpr.bvShl m.sub lz)
   let subR ← wire s!"{pfx}_subr"
-    (HExpr.mux (HExpr.bvEq sub (HExpr.litBV 0#9) ||| ~~~(HExpr.bvUlt lz eBig))
+    (HExpr.mux (HExpr.bvEq m.sub (HExpr.litBV 0#9) ||| ~~~(HExpr.bvUlt lz m.eBig))
       (HExpr.litBV 0#16)
-      (HExpr.bvCat sBig (HExpr.bvCat (eBig - lz) (HExpr.bvSlice norm 0 7))))
-  let body ← wire s!"{pfx}_body" (HExpr.mux (HExpr.bvEq sBig sSml) addR subR)
-  wire s!"{pfx}_out" (HExpr.mux (HExpr.bvEq eA (HExpr.litBV 0#8)) b (HExpr.mux (HExpr.bvEq eB (HExpr.litBV 0#8)) a body))
+      (HExpr.bvCat m.sBig (HExpr.bvCat (m.eBig - lz) (HExpr.bvSlice norm 0 7))))
+  wire s!"{pfx}_out" (HExpr.mux m.fastSel m.fastOut subR)
+
+open LambdaHDL.Builder in
+def bf16AddWire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
+  let mid ← bf16AddStage1Wire s!"{pfx}_s1" a b
+  bf16AddStage2Wire pfx mid
 
 open LambdaHDL.Builder in
 def bf16MacWire (pfx : String) (a b acc : HExpr (.bv 16)) : ModuleM (HExpr (.bv 16)) := do
@@ -312,20 +335,25 @@ def bf16MulToFp32Wire (pfx : String) (a b : HExpr (.bv 16)) : ModuleM (HExpr (.b
   let eA   ← wire s!"{pfx}_ea"   (HExpr.bvSlice a 7 8)
   let eB   ← wire s!"{pfx}_eb"   (HExpr.bvSlice b 7 8)
   let isZ  ← wire s!"{pfx}_isz"  (HExpr.bvEq eA (HExpr.litBV 0#8) ||| HExpr.bvEq eB (HExpr.litBV 0#8))
+  -- Parallel-speculative exponent & flag precompute (runs IN PARALLEL with MULT18X18D!)
+  let eRaw  ← wire s!"{pfx}_eraw" (HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB)
+  let eUnb0 ← wire s!"{pfx}_eu0"  (HExpr.bvSlice (eRaw - HExpr.litBV 127#10) 0 8)
+  let eUnb1 ← wire s!"{pfx}_eu1"  (HExpr.bvSlice (eRaw - HExpr.litBV 126#10) 0 8)
+  let uf0   ← wire s!"{pfx}_uf0"  (HExpr.bvUlt eRaw (HExpr.litBV 128#10))
+  let uf1   ← wire s!"{pfx}_uf1"  (HExpr.bvUlt eRaw (HExpr.litBV 127#10))
+  let ovf0  ← wire s!"{pfx}_ov0"  (~~~(HExpr.bvUlt eRaw (HExpr.litBV 382#10)))
+  let ovf1  ← wire s!"{pfx}_ov1"  (~~~(HExpr.bvUlt eRaw (HExpr.litBV 381#10)))
   let sigA : HExpr (.bv 16) := HExpr.bvCat (HExpr.litBV 0#8) (HExpr.bvCat (HExpr.litBV 1#1) (HExpr.bvSlice a 0 7))
   let sigB : HExpr (.bv 16) := HExpr.bvCat (HExpr.litBV 0#8) (HExpr.bvCat (HExpr.litBV 1#1) (HExpr.bvSlice b 0 7))
   let prod ← wire s!"{pfx}_prod" (sigA * sigB)
   let nSh  ← wire s!"{pfx}_nsh"  (HExpr.bvEq (HExpr.bvSlice prod 15 1) (HExpr.litBV 1#1))
   let m14  ← wire s!"{pfx}_m14"  (HExpr.mux nSh (HExpr.bvSlice prod 1 14) (HExpr.bvSlice prod 0 14))
-  let eSum ← wire s!"{pfx}_esum"
-    (HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB +
-      HExpr.mux nSh (HExpr.litBV 1#10) (HExpr.litBV 0#10))
-  let uf   ← wire s!"{pfx}_uf"   (HExpr.bvUlt eSum (HExpr.litBV 128#10))
-  let eUnb ← wire s!"{pfx}_eunb" (eSum - HExpr.litBV 127#10)
-  let ovf  ← wire s!"{pfx}_ovf"  (~~~(HExpr.bvUlt eUnb (HExpr.litBV 255#10)))
+  let eUnb ← wire s!"{pfx}_eunb" (HExpr.mux nSh eUnb1 eUnb0)
+  let uf   ← wire s!"{pfx}_uf"   (HExpr.mux nSh uf1 uf0)
+  let ovf  ← wire s!"{pfx}_ovf"  (HExpr.mux nSh ovf1 ovf0)
   let zRes : HExpr (.bv 32) := HExpr.bvCat sOut (HExpr.litBV 0#31)
   let iRes : HExpr (.bv 32) := HExpr.bvCat sOut (HExpr.litBV 0x7F800000#31)
-  let nRes : HExpr (.bv 32) := HExpr.bvCat sOut (HExpr.bvCat (HExpr.bvSlice eUnb 0 8) (HExpr.bvCat m14 (HExpr.litBV 0#9)))
+  let nRes : HExpr (.bv 32) := HExpr.bvCat sOut (HExpr.bvCat eUnb (HExpr.bvCat m14 (HExpr.litBV 0#9)))
   wire s!"{pfx}_out" (HExpr.mux (isZ ||| uf) zRes (HExpr.mux ovf iRes nRes))
 
 /-- Balanced log-depth 24-bit leading-zero counter on `sub[23:0]` (returns `0..23`).
@@ -461,18 +489,19 @@ def fp32AddStage1Wire (pfx : String) (a b : HExpr (.bv 32)) : ModuleM FP32AddMid
   let eBZ  ← wire s!"{pfx}_ebz"  (HExpr.bvEq eB (HExpr.litBV 0#8))
   let zSel ← wire s!"{pfx}_zsel" (eAZ ||| eBZ)
   let zOut ← wire s!"{pfx}_zout" (HExpr.mux eAZ b a)
-  let aGeB ← wire s!"{pfx}_ageb" (~~~(HExpr.bvUlt (HExpr.bvSlice a 0 31) (HExpr.bvSlice b 0 31)))
-  let sBig ← wire s!"{pfx}_sbig" (HExpr.mux aGeB (HExpr.bvSlice a 31 1) (HExpr.bvSlice b 31 1))
-  let sSml ← wire s!"{pfx}_ssml" (HExpr.mux aGeB (HExpr.bvSlice b 31 1) (HExpr.bvSlice a 31 1))
-  let sameS ← wire s!"{pfx}_sames" (HExpr.bvEq sBig sSml)
-  let eBig ← wire s!"{pfx}_ebig" (HExpr.mux aGeB eA eB)
-  let eSml ← wire s!"{pfx}_esml" (HExpr.mux aGeB eB eA)
-  let mBig ← wire s!"{pfx}_mbig" (HExpr.mux aGeB (HExpr.bvSlice a 0 23) (HExpr.bvSlice b 0 23))
-  let mSml ← wire s!"{pfx}_msml" (HExpr.mux aGeB (HExpr.bvSlice b 0 23) (HExpr.bvSlice a 0 23))
-  let diff ← wire s!"{pfx}_diff" (eBig - eSml)
-  let sigBig ← wire s!"{pfx}_sigb" (HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat (HExpr.litBV 1#1) mBig))
-  let sigSml ← wire s!"{pfx}_sigs" (HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat (HExpr.litBV 1#1) mSml))
-  let shSml  ← wire s!"{pfx}_shs"  (HExpr.mux (HExpr.bvUlt diff (HExpr.litBV 25#8)) (HExpr.bvShr sigSml diff) (HExpr.litBV 0#25))
+  let aGeB  ← wire s!"{pfx}_ageb"  (~~~(HExpr.bvUlt (HExpr.bvSlice a 0 31) (HExpr.bvSlice b 0 31)))
+  let sBig  ← wire s!"{pfx}_sbig"  (HExpr.mux aGeB (HExpr.bvSlice a 31 1) (HExpr.bvSlice b 31 1))
+  let sameS ← wire s!"{pfx}_sames" (HExpr.bvEq (HExpr.bvSlice a 31 1) (HExpr.bvSlice b 31 1))
+  let eBig  ← wire s!"{pfx}_ebig"  (HExpr.mux aGeB eA eB)
+  -- Parallel-speculative dual-path exponent diff & alignment shift (hides BOTH 8-bit diff AND 25-bit barrel shifter behind 31-bit aGeB!)
+  let sigA   ← wire s!"{pfx}_siga"  (HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat (HExpr.litBV 1#1) (HExpr.bvSlice a 0 23)))
+  let sigB   ← wire s!"{pfx}_sigb0" (HExpr.bvCat (HExpr.litBV 0#1) (HExpr.bvCat (HExpr.litBV 1#1) (HExpr.bvSlice b 0 23)))
+  let diffAB ← wire s!"{pfx}_dab"   (eA - eB)
+  let diffBA ← wire s!"{pfx}_dba"   (eB - eA)
+  let shB    ← wire s!"{pfx}_shb"   (HExpr.mux (HExpr.bvUlt diffAB (HExpr.litBV 25#8)) (HExpr.bvShr sigB (HExpr.bvSlice diffAB 0 5)) (HExpr.litBV 0#25))
+  let shA    ← wire s!"{pfx}_sha"   (HExpr.mux (HExpr.bvUlt diffBA (HExpr.litBV 25#8)) (HExpr.bvShr sigA (HExpr.bvSlice diffBA 0 5)) (HExpr.litBV 0#25))
+  let sigBig ← wire s!"{pfx}_sigb"  (HExpr.mux aGeB sigA sigB)
+  let shSml  ← wire s!"{pfx}_shs"   (HExpr.mux aGeB shB shA)
   let sum  ← wire s!"{pfx}_sum"  (sigBig + shSml)
   let sub  ← wire s!"{pfx}_sub"  (sigBig - shSml)
   return { zeroSel := zSel, zeroOut := zOut, sBig, eBig, sameSign := sameS, sum, sub }
@@ -565,15 +594,19 @@ def bf16MulFromProdWire (pfx : String) (a b prod : HExpr (.bv 16)) : ModuleM (HE
   let isZ  ← wire s!"{pfx}_isz"  (HExpr.bvEq eA (HExpr.litBV 0#8) ||| HExpr.bvEq eB (HExpr.litBV 0#8))
   let nSh  ← wire s!"{pfx}_nsh"  (HExpr.bvEq (HExpr.bvSlice prod 15 1) (HExpr.litBV 1#1))
   let mOut ← wire s!"{pfx}_mout" (HExpr.mux nSh (HExpr.bvSlice prod 8 7) (HExpr.bvSlice prod 7 7))
-  let eSum ← wire s!"{pfx}_esum"
-    (HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB +
-      HExpr.mux nSh (HExpr.litBV 1#10) (HExpr.litBV 0#10))
-  let uf   ← wire s!"{pfx}_uf"   (HExpr.bvUlt eSum (HExpr.litBV 128#10))
-  let eUnb ← wire s!"{pfx}_eunb" (eSum - HExpr.litBV 127#10)
-  let ovf  ← wire s!"{pfx}_ovf"  (~~~(HExpr.bvUlt eUnb (HExpr.litBV 255#10)))
+  let eRaw  ← wire s!"{pfx}_eraw" (HExpr.bvCat (HExpr.litBV 0#2) eA + HExpr.bvCat (HExpr.litBV 0#2) eB)
+  let eUnb0 ← wire s!"{pfx}_eu0"  (HExpr.bvSlice (eRaw - HExpr.litBV 127#10) 0 8)
+  let eUnb1 ← wire s!"{pfx}_eu1"  (HExpr.bvSlice (eRaw - HExpr.litBV 126#10) 0 8)
+  let uf0   ← wire s!"{pfx}_uf0"  (HExpr.bvUlt eRaw (HExpr.litBV 128#10))
+  let uf1   ← wire s!"{pfx}_uf1"  (HExpr.bvUlt eRaw (HExpr.litBV 127#10))
+  let ovf0  ← wire s!"{pfx}_ov0"  (~~~(HExpr.bvUlt eRaw (HExpr.litBV 382#10)))
+  let ovf1  ← wire s!"{pfx}_ov1"  (~~~(HExpr.bvUlt eRaw (HExpr.litBV 381#10)))
+  let eUnb  ← wire s!"{pfx}_eunb" (HExpr.mux nSh eUnb1 eUnb0)
+  let uf    ← wire s!"{pfx}_uf"   (HExpr.mux nSh uf1 uf0)
+  let ovf   ← wire s!"{pfx}_ovf"  (HExpr.mux nSh ovf1 ovf0)
   let zRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0#15)
   let iRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.litBV 0x7F80#15)
-  let nRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.bvCat (HExpr.bvSlice eUnb 0 8) mOut)
+  let nRes : HExpr (.bv 16) := HExpr.bvCat sOut (HExpr.bvCat eUnb mOut)
   wire s!"{pfx}_out" (HExpr.mux (isZ ||| uf) zRes (HExpr.mux ovf iRes nRes))
 
 /-- 16-entry concave correction `round(128 * (f - (2^f - 1)))` for `f ∈ [0, 1)` (`idx = frac[6:3]`).
