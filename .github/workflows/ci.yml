@@ -21,6 +21,6 @@ jobs:
           path: lambda-hdl
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run full λ-GPU formal proofs, Z3 CEC/BMC/k-Ind, Yosys LEC, arcilator, Verilator & Yosys PPA
+      - name: Run full λ-GPU formal proofs, Z3 CEC/BMC/k-Ind, Yosys LEC, arcilator, Verilator, Yosys PPA & 32-run GEMM Refinement
         working-directory: lambda-gpu
-        run: nix develop --command make all verilator-direct yosys
+        run: nix develop --command bash -c "make all verilator-direct yosys && lake exe lambda-gpu-gemm-refinement"
