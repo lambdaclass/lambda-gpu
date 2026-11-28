@@ -440,6 +440,12 @@ private def declRFBRAMs : ModuleM Unit := do
   let vgprWa ← wire "vgpr_wa" (.mux respIsLdg (HExpr.bvCat respWid respDst) (HExpr.bvCat s3Wid (bvRef 7 "s3_vgpr_dst")))
   let s3CommitV ← wire "s3_commit_v" (s3Commit &&& bitRef "s3_vgpr_we")
 
+  -- LDS writeback selects synchronous SMEM outputs, which are available before wire evaluation.
+  let smem (bank : Nat) := bvRef 32 s!"smem_b{bank}_rdata"
+  for lane in [0:4] do
+    let bank := bvRef 2 s!"s3_lds_b{lane}"
+    let _ ← wire s!"s3_lds_d{lane}" (mux4BV bank (smem 0) (smem 1) (smem 2) (smem 3))
+
   let wbV0 ← wire "wb_v0" (.mux respIsLdg (bvRef 32 "ext_resp_d0") (.mux (bitRef "s3_is_lds") (bvRef 32 "s3_lds_d0") (bvRef 32 "s3_v0")))
   let wbV1 ← wire "wb_v1" (.mux respIsLdg (.mux (respBcast ||| respScat) (bvRef 32 "ext_resp_d0") (bvRef 32 "ext_resp_d1")) (.mux (bitRef "s3_is_lds") (bvRef 32 "s3_lds_d1") (bvRef 32 "s3_v1")))
   let wbV2 ← wire "wb_v2" (.mux respIsLdg (.mux (respBcast ||| respScat) (bvRef 32 "ext_resp_d0") (bvRef 32 "ext_resp_d2")) (.mux (bitRef "s3_is_lds") (bvRef 32 "s3_lds_d2") (bvRef 32 "s3_v2")))
@@ -627,14 +633,10 @@ private def declExecuteB : ModuleM Unit := do
       (bvBit s25Act 2 &&& (HExpr.bvSlice ea2 0 2 === bBV), opC2)
     ] opC3
   let rfEn := bitRef "rf_read_en"
-  let sr0 ← memBRAM "smem_b0" 6 32 (smemBankAddr 0) (smemBankWe 0) (smemBankAddr 0) (smemBankWd 0) rfEn
-  let sr1 ← memBRAM "smem_b1" 6 32 (smemBankAddr 1) (smemBankWe 1) (smemBankAddr 1) (smemBankWd 1) rfEn
-  let sr2 ← memBRAM "smem_b2" 6 32 (smemBankAddr 2) (smemBankWe 2) (smemBankAddr 2) (smemBankWd 2) rfEn
-  let sr3 ← memBRAM "smem_b3" 6 32 (smemBankAddr 3) (smemBankWe 3) (smemBankAddr 3) (smemBankWd 3) rfEn
-  let _ ← wire "s3_lds_d0" (mux4BV (bvRef 2 "s3_lds_b0") sr0 sr1 sr2 sr3)
-  let _ ← wire "s3_lds_d1" (mux4BV (bvRef 2 "s3_lds_b1") sr0 sr1 sr2 sr3)
-  let _ ← wire "s3_lds_d2" (mux4BV (bvRef 2 "s3_lds_b2") sr0 sr1 sr2 sr3)
-  let _ ← wire "s3_lds_d3" (mux4BV (bvRef 2 "s3_lds_b3") sr0 sr1 sr2 sr3)
+  let _ ← memBRAM "smem_b0" 6 32 (smemBankAddr 0) (smemBankWe 0) (smemBankAddr 0) (smemBankWd 0) rfEn
+  let _ ← memBRAM "smem_b1" 6 32 (smemBankAddr 1) (smemBankWe 1) (smemBankAddr 1) (smemBankWd 1) rfEn
+  let _ ← memBRAM "smem_b2" 6 32 (smemBankAddr 2) (smemBankWe 2) (smemBankAddr 2) (smemBankWd 2) rfEn
+  let _ ← memBRAM "smem_b3" 6 32 (smemBankAddr 3) (smemBankWe 3) (smemBankAddr 3) (smemBankWd 3) rfEn
 
   -- EX1 control & result muxes
   let isSalu := HExpr.bvUle (.litBV 0x01#8) s25OpW &&& HExpr.bvUle s25OpW (.litBV 0x0C#8)

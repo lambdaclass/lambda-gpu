@@ -15,3 +15,6 @@ lean_exe «lambda-gpu-golden» where
 
 lean_exe «lambda-gpu-gen» where
   root := `LambdaGPU.GenMain
+
+lean_exe «lambda-gpu-gemm-refinement» where
+  root := `LambdaGPU.Examples.GemmRefinement
