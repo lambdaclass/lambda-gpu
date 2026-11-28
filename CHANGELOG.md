@@ -2,6 +2,36 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.6.0] — 2026-11-28 (Direct Z3-Verified `TileScoreboardCtrl` Submodule Instantiation, Multi-Block Online FlashAttention-2 `4x8`, Universal End-to-End Compiler Proof & 4-Beat `ARLEN=3` AXI4 Bursts)
+
+### Added
+- **Direct Instantiation of Z3-Verified `TileScoreboardCtrl` (`u_sb`) inside `PipedTileCore` — Zero Model-Extraction Gap!** ([ScoreboardBMC.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/ScoreboardBMC.lean), [PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean)):
+  - Replaced `PipedTileCore`'s inline `tq0_*`/`tq1_*`/`mma_busy` scoreboard registers and control rules with a **true hierarchical `SubModInst` (`submod "u_sb" tileScoreboardCtrl`)** — the exact RTL submodule proved by Z3 16-cycle BMC + Unbounded $k$-Induction ($t \in [0, \infty)$) and Yosys pure-I/O Backend LEC!
+  - Preserved hierarchically through CIRCT `firtool`, Yosys Xilinx synthesis (`TileScoreboardCtrl`: 51 cells / 17 `FDRE`), and `LambdaMesh2x2SoC` (now **14 hierarchical submodules** and **72 live RTL `HAssert` invariants** checked simultaneously in Verilator: `4×7` `TileScoreboardCtrl` + `4×8` `SplitToAXI4Bridge` + `8` `AXI4Mux4` + `4` `AXI4LiteCSR`!).
+- **True Multi-Block Online-Rescaling FlashAttention-2 (`flash_online_attn_4x8`)** ([V2Kernels.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Kernels/V2Kernels.lean), [tb_piped_core.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_piped_core.cpp)):
+  - Streams **2 distinct $4 \times 4$ K/V blocks** ($K_0, V_0$ and $K_1, V_1$, total sequence length $N = 8$, **256 mixed-precision `W_MMA_BF16_F32` MACs**), maintaining running per-row `(m_prev, l_prev, O_prev)` in SMEM and performing true online FlashAttention-2 rescaling ($\alpha = 2^{m_{\text{prev}} - m_{\text{new}}}$, $\beta = 2^{m_{\text{cur}} - m_{\text{new}}}$, $l_{\text{new}} = \alpha l_{\text{prev}} + \beta l_{\text{cur}}$, $O_{\text{new}} = (\alpha O_{\text{prev}} + \beta O_{\text{cur}}) / l_{\text{new}}$) using hardware `V_BF16_EXP2`, `V_BF16_RCP`, `V_BF16_MUL`, `V_BF16_ADD`/`SUB`, `V_BF16_MAX`, and `V_SHFL`!
+  - Verified bit-exact against Lean's `Golden` oracle AND independently validated against IEEE-754 `float64` full $4 \times 8$ attention: **`max|O_hw - O_f64| = 0.0066` (`0.86%` relative error!)**.
+- **Universal Zero-`sorry` End-to-End Multi-Step Compiler Correctness Theorem (`compileGemm4x4_end_to_end_spec`)** ([CompilerProofs.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/CompilerProofs.lean), [Audit.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Proofs/Audit.lean)):
+  - Added `stepWarp_t_mov`, `stepWarp_stg`, and proved **`compileGemm4x4_end_to_end_spec`** **universally over ALL $2^{1024}$ possible 4×4 `BitVec 32` input matrices `A, B`**: assembling and executing all 16 instructions of `compileGemm4x4 0 16 32` terminates cleanly (`halted = true`, `cycles = 16`) and writes the exact mathematical product `C[r,c] = ∑_k A[r,k]*B[k,c]` into `gmem[32..47]`!
+  - Total machine-checked zero-`sorry` Lean 4 theorems increased from **52 → 55** (`Audit.lean`).
+- **True 4-Beat `ARLEN=3` 64-Byte ARM AXI4 Burst Reads for Contiguous `DMA_PUSH` Tiles** ([PipedTileCore.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/PipedTileCore.lean), [CoreAXI4.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/CoreAXI4.lean), [Mesh2x2SoC.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/Mesh2x2SoC.lean), built on `lambda-hdl` v0.11):
+  - Contiguous `DMA_PUSH` (`stride == 4`) issues a single 4-beat 64-byte `ARLEN=3` burst instead of 4 separate 16-byte single-beat `AR` requests — cutting AXI4 `AR` read handshakes by an **exact 4.0×** (`32 → 8` on the 4-core SoC; `8 → 2` on `tileGemm_4x4_wmma` / `bf16_gemm_4x4_wmma`; `16 → 4` on `fused_flash_attn_4x4`) and speeding up the full 4-core SoC by **55 wall cycles**!
+
+### Verified (100% Bit-for-Bit Pass)
+- **Single-Core `PipedTileCore` (`firtool` SV + Direct SV)**: **80/80 runs PASS** (20 kernels × `{1c, 50c DRAM}` × 2 SV flows), including **`flash_online_attn_4x8`** (`1,448 cyc` @ 1c / `1,640 cyc` @ 50c DRAM, `256` mixed-precision MACs, **`max|O_hw - O_f64| = 0.0066` (`0.86%` rel)** vs. IEEE-754 `float64`!).
+- **Single-Core AXI4 (`LambdaGPUCoreAXI4_firtool.sv`)**: **10/10 runs PASS** with 4-beat `ARLEN=3` bursts (`tileGemm_4x4_wmma` `AR=2`, `bf16_gemm_4x4_wmma` `AR=2`, `fused_flash_attn_4x4` `AR=4`) + live backpressure + 0 `HAssert` violations.
+- **Full 4-Core GPU SoC (`LambdaMesh2x2SoC_firtool.sv`)**:
+  - **1c DRAM**: **`573` wall cyc** (down from `628`, **-55 cyc**) | CSR(`cyc=76, ret=110, mma=320`) | **`AXI4 AR=8`** (**4.0× fewer ARs!**), `AW=12, W=12, B=12` | **`CoreWr=[0,0,4,8]` (0 DRAM spill!)** | **0/72 live `HAssert` violations** | **PASS**
+  - **50c DRAM**: **`672` wall cyc** (down from `727`, **-55 cyc**) | CSR(`cyc=124, ret=110, mma=320`) | **`AXI4 AR=8`** (**4.0× fewer ARs!**), `AW=12, W=12, B=12` | **`CoreWr=[0,0,4,8]` (0 DRAM spill!)** | **0/72 live `HAssert` violations** | **PASS**
+- **Complete Formal Verification & PPA Stack**:
+  - **55 zero-`sorry` Lean 4 theorems** (`Audit.lean`, including `compileGemm4x4_end_to_end_spec`) + **5/5 bug-injection rejections**
+  - **10/10 Z3 proofs `unsat`** (8 CEC + 16-cyc RTL BMC + Unbounded $k$-Induction) + **2/2 mutants `sat`**
+  - **4/4 Yosys pure-I/O miter Backend LEC PASS** + **1/1 LEC mutant rejected**
+  - **CIRCT `arcilator` LLVM IR**: `PipedTileCore` (`8,682` lines) + `LambdaMesh2x2SoC` (`26,869` lines)
+  - **Yosys Xilinx 7-Series PPA (`PipedTileCore` + `u_sb`)**: **11,570 LCs**, **48 `DSP48E1`** (0 extra DSPs!), **15 BRAMs**, **128 `RAM64X1S`**, **5,479 FFs / 0 latches**, `ABC9` AIG depth **`44` (avg `2.62`)**, mapped LUT depth **`lev = 17` (avg `1.47`), `levB = 24`**.
+
+---
+
 ## [2.5.0] — 2026-11-27 (GPU End-to-End Backend LEC, RTL-Level Z3 BMC + Unbounded $k$-Induction, Multi-Head FlashAttention-2 4-Core SoC & GitHub Actions CI)
 
 ### Added

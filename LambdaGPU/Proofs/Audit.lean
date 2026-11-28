@@ -74,4 +74,7 @@ open LambdaGPU.Compiler
 #print axioms stepWarp_w_mma_i8
 #print axioms stepWarp_w_mma_bf16
 #print axioms stepWarp_w_mma_bf16_f32
+#print axioms stepWarp_t_mov
+#print axioms stepWarp_stg
 #print axioms stepWarp_s_end
+#print axioms compileGemm4x4_end_to_end_spec

@@ -74,10 +74,11 @@ def lambdaGPUCoreAXI4 : HModule :=
       { portName := "noc_tx_ready",     ty := .bit,   expr := .litBit true }
     ]
 
-    -- Instantiate formally verified `SplitToAXI4Bridge` (`u_axi4`)
+    -- Instantiate formally verified `SplitToAXI4Bridge` (`u_axi4`, supports 4-beat ARLEN=3 DMA bursts!)
     let uAxi4 ← submod "u_axi4" axi4Mod [
       { portName := "req_valid",     ty := .bit,    expr := uCore.out "ext_req_valid" .bit },
       { portName := "req_we",        ty := .bit,    expr := uCore.out "ext_req_we" .bit },
+      { portName := "req_burst",     ty := .bit,    expr := uCore.out "ext_req_burst" .bit },
       { portName := "req_addr",      ty := .bv 16,  expr := uCore.out "ext_req_addr" (.bv 16) },
       { portName := "req_tag",       ty := .bv 8,   expr := uCore.out "ext_req_tag" (.bv 8) },
       { portName := "req_wmask",     ty := .bv 4,   expr := uCore.out "ext_req_wmask" (.bv 4) },
@@ -125,6 +126,6 @@ def lambdaGPUCoreAXI4 : HModule :=
     output "m_axi_rready"  (uAxi4.out "m_axi_rready" .bit)
 
 def lambdaGPUCoreAXI4Design : HDesign :=
-  { top := "LambdaGPUCoreAXI4", modules := [coreMod, axi4Mod, lambdaGPUCoreAXI4] }
+  { top := "LambdaGPUCoreAXI4", modules := [tileScoreboardCtrl, coreMod, axi4Mod, lambdaGPUCoreAXI4] }
 
 end LambdaGPU.HDL

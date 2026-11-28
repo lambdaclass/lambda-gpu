@@ -142,6 +142,7 @@ def lambdaMesh2x2SoC : HModule :=
       let _ ← submod s!"u_axi{c}" socAxi4Mod [
         { portName := "req_valid",     ty := .bit,    expr := cOut c "ext_req_valid" .bit },
         { portName := "req_we",        ty := .bit,    expr := cOut c "ext_req_we" .bit },
+        { portName := "req_burst",     ty := .bit,    expr := cOut c "ext_req_burst" .bit },
         { portName := "req_addr",      ty := .bv 16,  expr := cOut c "ext_req_addr" (.bv 16) },
         { portName := "req_tag",       ty := .bv 8,   expr := cOut c "ext_req_tag" (.bv 8) },
         { portName := "req_wmask",     ty := .bv 4,   expr := cOut c "ext_req_wmask" (.bv 4) },
@@ -176,6 +177,7 @@ def lambdaMesh2x2SoC : HModule :=
         { portName := s!"m{c}_axi_arvalid", ty := .bit,    expr := aOut c "m_axi_arvalid" .bit },
         { portName := s!"m{c}_axi_arid",    ty := .bv 8,   expr := aOut c "m_axi_arid" (.bv 8) },
         { portName := s!"m{c}_axi_araddr",  ty := .bv 32,  expr := aOut c "m_axi_araddr" (.bv 32) },
+        { portName := s!"m{c}_axi_arlen",   ty := .bv 8,   expr := aOut c "m_axi_arlen" (.bv 8) },
         { portName := s!"m{c}_axi_rready",  ty := .bit,    expr := aOut c "m_axi_rready" .bit }
       ]
     muxInWires := muxInWires ++ [
@@ -255,6 +257,6 @@ def lambdaMesh2x2SoC : HModule :=
 
 def lambdaMesh2x2SoCDesign : HDesign :=
   { top := "LambdaMesh2x2SoC",
-    modules := [socCoreMod, socAxi4Mod, socMux4Mod, socCsrMod, lambdaMesh2x2SoC] }
+    modules := [tileScoreboardCtrl, socCoreMod, socAxi4Mod, socMux4Mod, socCsrMod, lambdaMesh2x2SoC] }
 
 end LambdaGPU.HDL

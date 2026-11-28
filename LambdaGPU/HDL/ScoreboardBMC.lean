@@ -106,9 +106,15 @@ private def buildTileScoreboardCtrl (name : String) (injectOverflowBug : Bool) :
     output "q0_ready_out" tq0Ready.val
     output "q1_alloc_out" tq1Alloc.val
     output "q1_ready_out" tq1Ready.val
+    output "q0_head_out"  tq0Head.val
+    output "q0_tail_out"  tq0Tail.val
+    output "q1_head_out"  tq1Head.val
+    output "q1_tail_out"  tq1Tail.val
     output "mma_busy_out" mmaBusy.val
     output "q0_full_out"  q0Full
     output "q1_full_out"  q1Full
+    output "q0_empty_out" q0Empty
+    output "q1_empty_out" q1Empty
 
 def tileScoreboardCtrl : HModule := buildTileScoreboardCtrl "TileScoreboardCtrl" false
 def tileScoreboardCtrlBuggy : HModule := buildTileScoreboardCtrl "TileScoreboardCtrlBuggy" true

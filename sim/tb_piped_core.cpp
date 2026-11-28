@@ -128,13 +128,18 @@ static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
         }
       } else {
         dram_reads++;
-        DramResp resp;
-        resp.ready_cycle = cyc + dram_latency;
-        resp.tag = dut.ext_req_tag;
-        for (int k = 0; k < 4; ++k) {
-          resp.d[k] = (addr + k < gmem.size()) ? gmem[addr + k] : 0;
+        int nbeats = dut.ext_req_burst ? 4 : 1;
+        for (int b = 0; b < nbeats; ++b) {
+          DramResp resp;
+          resp.ready_cycle = cyc + dram_latency + b;
+          uint8_t base_tag = dut.ext_req_tag;
+          resp.tag = dut.ext_req_burst ? static_cast<uint8_t>((base_tag & ~0x0Cu) | ((b & 3) << 2)) : base_tag;
+          for (int k = 0; k < 4; ++k) {
+            uint32_t idx = addr + b * 4 + k;
+            resp.d[k] = (idx < gmem.size()) ? gmem[idx] : 0;
+          }
+          dram_pipe.push_back(resp);
         }
-        dram_pipe.push_back(resp);
       }
     }
 
@@ -200,6 +205,42 @@ static RunStats run_kernel(const V2KernelTest& t, int dram_latency) {
       }
       std::printf("  [IEEE-f64 FlashAttention-2 Accuracy] max|rowSum(P)-1|=%.4f, max|O_hw-O_f64|=%.4f (rel=%.2f%%)\n",
                   max_rowsum_err, max_abs_err, max_rel_err * 100.0);
+    }
+    if (ok && std::strcmp(t.name, "flash_online_attn_4x8") == 0 && dram_latency == 1) {
+      // Independent IEEE-754 float64 full 4×8 Softmax2(Q * [K0^T | K1^T]) * [V0; V1] reference!
+      double Q[4][4], KT[4][8], V[8][4], S[4][8], P[4][8];
+      for (int i = 0; i < 16; ++i) {
+        Q[i/4][i%4]      = bf16_to_f64(t.init_gmem[i]);
+        KT[i/4][i%4]     = bf16_to_f64(t.init_gmem[16 + i]);
+        KT[i/4][4 + i%4] = bf16_to_f64(t.init_gmem[32 + i]);
+        V[i/4][i%4]      = bf16_to_f64(t.init_gmem[48 + i]);
+        V[4 + i/4][i%4]  = bf16_to_f64(t.init_gmem[64 + i]);
+      }
+      for (int r = 0; r < 4; ++r) {
+        double m = -1e300;
+        for (int c = 0; c < 8; ++c) {
+          double acc = 0.0;
+          for (int k = 0; k < 4; ++k) acc += Q[r][k] * KT[k][c];
+          S[r][c] = acc;
+          m = std::max(m, acc);
+        }
+        double sum = 0.0;
+        for (int c = 0; c < 8; ++c) { P[r][c] = std::exp2(S[r][c] - m); sum += P[r][c]; }
+        for (int c = 0; c < 8; ++c) P[r][c] /= sum;
+      }
+      double max_abs_err = 0.0, max_rel_err = 0.0;
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          double acc = 0.0;
+          for (int k = 0; k < 8; ++k) acc += P[r][k] * V[k][c];
+          double hw = (double)u32_to_f32(gmem[t.check_off + r * 4 + c]);
+          double ae = std::fabs(hw - acc);
+          max_abs_err = std::max(max_abs_err, ae);
+          if (std::fabs(acc) > 1e-6) max_rel_err = std::max(max_rel_err, ae / std::fabs(acc));
+        }
+      }
+      std::printf("  [IEEE-f64 Online FlashAttention-2 4x8 (2 K/V Blks)] max|O_hw-O_f64|=%.4f (rel=%.2f%%)\n",
+                  max_abs_err, max_rel_err * 100.0);
     }
   }
   return {ok, dut.perf_cycles_out, dut.perf_retired_out, dut.perf_mma_out,

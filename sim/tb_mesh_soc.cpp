@@ -12,6 +12,7 @@
 struct AxiReadResp {
   int ready_cycle;
   uint16_t id;
+  uint8_t last;
   uint32_t d[4];
 };
 struct AxiWriteAddr { uint16_t id; uint32_t addr; };
@@ -37,7 +38,7 @@ struct SocEnv {
 
     if (!r_pipe.empty() && r_pipe.front().ready_cycle <= cyc) {
       const auto& r = r_pipe.front();
-      dut.m_axi_rvalid = 1; dut.m_axi_rid = r.id; dut.m_axi_rresp = 0; dut.m_axi_rlast = 1;
+      dut.m_axi_rvalid = 1; dut.m_axi_rid = r.id; dut.m_axi_rresp = 0; dut.m_axi_rlast = r.last;
       for (int k = 0; k < 4; ++k) dut.m_axi_rdata[k] = r.d[k];
     } else {
       dut.m_axi_rvalid = 0; dut.m_axi_rid = 0; dut.m_axi_rlast = 0;
@@ -55,11 +56,18 @@ struct SocEnv {
     if (dut.m_axi_arvalid && dut.m_axi_arready) {
       ar_beats++;
       uint32_t waddr = dut.m_axi_araddr >> 2;
-      AxiReadResp resp;
-      resp.ready_cycle = cyc + dram_latency;
-      resp.id = static_cast<uint16_t>(dut.m_axi_arid);
-      for (int k = 0; k < 4; ++k) resp.d[k] = (waddr + k < gmem.size()) ? gmem[waddr + k] : 0;
-      r_pipe.push_back(resp);
+      int nbeats = static_cast<int>(dut.m_axi_arlen) + 1;
+      for (int b = 0; b < nbeats; ++b) {
+        AxiReadResp resp;
+        resp.ready_cycle = cyc + dram_latency + b;
+        resp.id = static_cast<uint16_t>(dut.m_axi_arid);
+        resp.last = (b == nbeats - 1) ? 1 : 0;
+        for (int k = 0; k < 4; ++k) {
+          uint32_t idx = waddr + b * 4 + k;
+          resp.d[k] = (idx < gmem.size()) ? gmem[idx] : 0;
+        }
+        r_pipe.push_back(resp);
+      }
     }
     if (dut.m_axi_awvalid && dut.m_axi_awready) {
       aw_beats++;

@@ -82,7 +82,7 @@ static int run_mesh(int dram_latency) {
 
     dut.eval();
 
-    auto sample_req = [&](int c, CData v, CData we, SData addr, CData tag, CData wm,
+    auto sample_req = [&](int c, CData v, CData we, CData burst, SData addr, CData tag, CData wm,
                           IData w0, IData w1, IData w2, IData w3) {
       if (!v) return;
       if (we) {
@@ -93,20 +93,26 @@ static int run_mesh(int dram_latency) {
         }
       } else {
         dram_reads[c]++;
-        DramResp resp;
-        resp.ready_cycle = cyc + dram_latency;
-        resp.tag = tag;
-        for (int k = 0; k < 4; ++k) resp.d[k] = (addr + k < gmem.size()) ? gmem[addr + k] : 0;
-        pipes[c].push_back(resp);
+        int nbeats = burst ? 4 : 1;
+        for (int b = 0; b < nbeats; ++b) {
+          DramResp resp;
+          resp.ready_cycle = cyc + dram_latency + b;
+          resp.tag = burst ? static_cast<uint8_t>((tag & ~0x0Cu) | ((b & 3) << 2)) : tag;
+          for (int k = 0; k < 4; ++k) {
+            uint32_t idx = addr + b * 4 + k;
+            resp.d[k] = (idx < gmem.size()) ? gmem[idx] : 0;
+          }
+          pipes[c].push_back(resp);
+        }
       }
     };
-    sample_req(0, dut.c0_ext_req_valid, dut.c0_ext_req_we, dut.c0_ext_req_addr, dut.c0_ext_req_tag, dut.c0_ext_req_wmask,
+    sample_req(0, dut.c0_ext_req_valid, dut.c0_ext_req_we, dut.c0_ext_req_burst, dut.c0_ext_req_addr, dut.c0_ext_req_tag, dut.c0_ext_req_wmask,
                dut.c0_ext_req_wdata0, dut.c0_ext_req_wdata1, dut.c0_ext_req_wdata2, dut.c0_ext_req_wdata3);
-    sample_req(1, dut.c1_ext_req_valid, dut.c1_ext_req_we, dut.c1_ext_req_addr, dut.c1_ext_req_tag, dut.c1_ext_req_wmask,
+    sample_req(1, dut.c1_ext_req_valid, dut.c1_ext_req_we, dut.c1_ext_req_burst, dut.c1_ext_req_addr, dut.c1_ext_req_tag, dut.c1_ext_req_wmask,
                dut.c1_ext_req_wdata0, dut.c1_ext_req_wdata1, dut.c1_ext_req_wdata2, dut.c1_ext_req_wdata3);
-    sample_req(2, dut.c2_ext_req_valid, dut.c2_ext_req_we, dut.c2_ext_req_addr, dut.c2_ext_req_tag, dut.c2_ext_req_wmask,
+    sample_req(2, dut.c2_ext_req_valid, dut.c2_ext_req_we, dut.c2_ext_req_burst, dut.c2_ext_req_addr, dut.c2_ext_req_tag, dut.c2_ext_req_wmask,
                dut.c2_ext_req_wdata0, dut.c2_ext_req_wdata1, dut.c2_ext_req_wdata2, dut.c2_ext_req_wdata3);
-    sample_req(3, dut.c3_ext_req_valid, dut.c3_ext_req_we, dut.c3_ext_req_addr, dut.c3_ext_req_tag, dut.c3_ext_req_wmask,
+    sample_req(3, dut.c3_ext_req_valid, dut.c3_ext_req_we, dut.c3_ext_req_burst, dut.c3_ext_req_addr, dut.c3_ext_req_tag, dut.c3_ext_req_wmask,
                dut.c3_ext_req_wdata0, dut.c3_ext_req_wdata1, dut.c3_ext_req_wdata2, dut.c3_ext_req_wdata3);
 
     bool pop[4];

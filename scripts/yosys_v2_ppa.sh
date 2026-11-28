@@ -21,9 +21,9 @@ echo ">>> [3/4] Yosys ABC9 Xilinx 7-Series Logic-Level Depth (AIG lev + Mapped l
 echo "  Sparkle v1 Unpipelined TileCore:"
 yosys -p "read_verilog -sv bench/v1_sparkle/lambda_gpu_tile_core.sv; synth_xilinx -top LambdaGPU_RTL_TileCore_lambdaTileCore -family xc7" \
   | grep -E "ABC: Mapping|ABC:.*and =" | tail -n 3
-echo "  lambda-hdl v2 4-Stage PipedTileCore:"
+echo "  lambda-hdl v2 6-Stage PipedTileCore (+TileScoreboardCtrl u_sb):"
 yosys -p "read_verilog -sv -DSYNTHESIS gen/PipedTileCore.sv; synth_xilinx -top PipedTileCore -family xc7" \
-  | grep -E "ABC: Mapping|ABC:.*and =" | tail -n 3
+  | grep -E "ABC: Mapping|ABC:.*and =" | head -n 4
 
 echo ""
 echo ">>> [4/4] lambda-hdl v2 True Hierarchical 2x2 Mesh (4x PipedTileCore preserved)"

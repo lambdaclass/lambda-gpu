@@ -128,6 +128,7 @@ def lambdaMesh2x2 : HModule :=
       output s!"c{c}_cycles"         (coreOut c "perf_cycles_out" (.bv 32))
       output s!"c{c}_ext_req_valid"  (coreOut c "ext_req_valid" .bit)
       output s!"c{c}_ext_req_we"     (coreOut c "ext_req_we" .bit)
+      output s!"c{c}_ext_req_burst"  (coreOut c "ext_req_burst" .bit)
       output s!"c{c}_ext_req_addr"   (coreOut c "ext_req_addr" (.bv 16))
       output s!"c{c}_ext_req_tag"    (coreOut c "ext_req_tag" (.bv 8))
       output s!"c{c}_ext_req_wmask"  (coreOut c "ext_req_wmask" (.bv 4))
@@ -136,8 +137,8 @@ def lambdaMesh2x2 : HModule :=
       output s!"c{c}_ext_req_wdata2" (coreOut c "ext_req_wdata2" (.bv 32))
       output s!"c{c}_ext_req_wdata3" (coreOut c "ext_req_wdata3" (.bv 32))
 
-/-- Complete true hierarchical 2×2 Mesh design (`PipedTileCore` + `LambdaMesh2x2`). -/
+/-- Complete true hierarchical 2×2 Mesh design (`TileScoreboardCtrl` + `PipedTileCore` + `LambdaMesh2x2`). -/
 def lambdaMesh2x2Design : HDesign :=
-  { top := "LambdaMesh2x2", modules := [coreChild, lambdaMesh2x2] }
+  { top := "LambdaMesh2x2", modules := [tileScoreboardCtrl, coreChild, lambdaMesh2x2] }
 
 end LambdaGPU.HDL

@@ -238,6 +238,108 @@ def flashSoftmaxAttn4x4Kernel (baseQ baseKT baseV baseTmpP baseOut : Nat) : Arra
     s_end
   ]
 
+/-- **True Multi-Block Online-Rescaling FlashAttention-2 (`O = Softmax2(Q × [K0ᵀ | K1ᵀ]) × [V0; V1]`)**:
+    Streams **2 K/V blocks ($N=8$)** in a single online pass WITHOUT ever materializing the $4 \times 8$
+    score matrix $S$:
+    - **Block 0 (`K0ᵀ`, `V0`)**: computes `S0 = Q × K0ᵀ` (`W_MMA_BF16_F32`), per-row max `m0` → `SMEM[0..3]`,
+      unnormalized `P̃0 = 2^(S0 - m0)`, row sum `l0` → `SMEM[4..7]`, `O0 = P̃0 × V0` (`W_MMA_BF16_F32`) → `SMEM[16..31]`.
+    - **Block 1 (`K1ᵀ`, `V1`)**: computes `S1 = Q × K1ᵀ` (`W_MMA_BF16_F32`), updates running
+      `m_new = max(m0, m1)`, rescale factor `α = 2^(m0 - m_new)` → `SMEM[8..11]`, unnormalized
+      `P̃1 = 2^(S1 - m_new)`, running normalizer `l_new = α * l0 + sum(P̃1)` → `SMEM[4..7]`,
+      `O1 = P̃1 × V1` (`W_MMA_BF16_F32`), then merges & normalizes `O_final = (α * O0 + O1) / l_new`! -/
+def flashOnlineAttn4x8Kernel (baseQ baseK0T baseK1T baseV0 baseV1 baseTmpP baseOut : Nat) : Array InstrWord :=
+  let blk0Row (r : Nat) : Array InstrWord := #[
+    t_mov 1 0 r (waitMask := 0x2#4),              -- v1 = S0_fp32[r, lane]
+    v_fp32_to_bf16 1 (v 1),                       -- v1 = S0_bf16[r, lane]
+    v_shfl_xor 2 (v 1) (k 1),
+    v_bf16_max 3 (v 1) (v 2),
+    v_shfl_xor 2 (v 3) (k 2),
+    v_bf16_max 3 (v 3) (v 2),                     -- v3 = m0[r]
+    sts (k 0) (k 0) (v 3) (Int.ofNat r),          -- SMEM[r] = m0[r]
+    v_bf16_sub 4 (v 1) (v 3),                     -- v4 = S0 - m0 <= 0
+    v_bf16_exp2 4 (v 4),                          -- v4 = P̃0[r, lane]
+    v_shfl_xor 2 (v 4) (k 1),
+    v_bf16_add 5 (v 4) (v 2),
+    v_shfl_xor 2 (v 5) (k 2),
+    v_bf16_add 5 (v 5) (v 2),                     -- v5 = l0[r]
+    sts (k 0) (k 0) (v 5) (Int.ofNat (4 + r)),    -- SMEM[4+r] = l0[r]
+    stg (s 10) laneId (v 4) (Int.ofNat (r * 4))   -- tmpP[r*4+lane] = P̃0
+  ]
+  let saveO0Row (r : Nat) : Array InstrWord := #[
+    t_mov 1 0 r (waitMask := 0x2#4),
+    v_fp32_to_bf16 1 (v 1),
+    sts (k 16) laneId (v 1) (Int.ofNat (r * 4))   -- SMEM[16+r*4+lane] = O0_bf16
+  ]
+  let blk1Row (r : Nat) : Array InstrWord := #[
+    t_mov 1 0 r (waitMask := 0x2#4),              -- v1 = S1_fp32[r, lane]
+    v_fp32_to_bf16 1 (v 1),                       -- v1 = S1_bf16[r, lane]
+    v_shfl_xor 2 (v 1) (k 1),
+    v_bf16_max 3 (v 1) (v 2),
+    v_shfl_xor 2 (v 3) (k 2),
+    v_bf16_max 3 (v 3) (v 2),                     -- v3 = m_blk1
+    lds 6 (k 0) (k 0) (Int.ofNat r),              -- v6 = m_old = m0[r]
+    v_bf16_max 7 (v 6) (v 3),                     -- v7 = m_new = max(m_old, m_blk1)
+    v_bf16_sub 8 (v 6) (v 7),                     -- v8 = m_old - m_new <= 0
+    v_bf16_exp2 8 (v 8),                          -- v8 = alpha = 2^(m_old - m_new)
+    sts (k 0) (k 0) (v 8) (Int.ofNat (8 + r)),    -- SMEM[8+r] = alpha
+    v_bf16_sub 4 (v 1) (v 7),                     -- v4 = S1 - m_new <= 0
+    v_bf16_exp2 4 (v 4),                          -- v4 = P̃1[r, lane]
+    v_shfl_xor 2 (v 4) (k 1),
+    v_bf16_add 5 (v 4) (v 2),
+    v_shfl_xor 2 (v 5) (k 2),
+    v_bf16_add 5 (v 5) (v 2),                     -- v5 = l_blk1
+    lds 9 (k 0) (k 0) (Int.ofNat (4 + r)),        -- v9 = l_old
+    v_bf16_mul 9 (v 9) (v 8),                     -- v9 = l_old * alpha
+    v_bf16_add 9 (v 9) (v 5),                     -- v9 = l_new = l_old * alpha + l_blk1
+    sts (k 0) (k 0) (v 9) (Int.ofNat (4 + r)),    -- SMEM[4+r] = l_new
+    stg (s 10) laneId (v 4) (Int.ofNat (r * 4))   -- tmpP[r*4+lane] = P̃1
+  ]
+  let finalMergeRow (r : Nat) : Array InstrWord := #[
+    t_mov 1 0 r (waitMask := 0x2#4),              -- v1 = O1_fp32
+    v_fp32_to_bf16 1 (v 1),                       -- v1 = O1_bf16
+    lds 2 (k 16) laneId (Int.ofNat (r * 4)),      -- v2 = O0_bf16
+    lds 8 (k 0) (k 0) (Int.ofNat (8 + r)),        -- v8 = alpha
+    lds 9 (k 0) (k 0) (Int.ofNat (4 + r)),        -- v9 = l_final
+    v_bf16_mul 2 (v 2) (v 8),                     -- v2 = alpha * O0
+    v_bf16_add 1 (v 2) (v 1),                     -- v1 = alpha * O0 + O1
+    v_bf16_rcp 9 (v 9),                           -- v9 = 1 / l_final
+    v_bf16_mul 1 (v 1) (v 9),                     -- v1 = (alpha * O0 + O1) / l_final
+    v_bf16_to_fp32 1 (v 1),                       -- v1 = O_final_fp32
+    stg (s 12) laneId (v 1) (Int.ofNat (r * 4))
+  ]
+  -- Block 0: S0 = Q * K0^T -> (m0, l0, P̃0) -> O0 = P̃0 * V0
+  #[
+    s_movi 8  (BitVec.ofNat 32 baseQ),
+    s_movi 9  (BitVec.ofNat 32 baseK0T),
+    s_movi 10 (BitVec.ofNat 32 baseTmpP),
+    t_clear 0,
+    dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2)
+  ] ++ blk0Row 0 ++ blk0Row 1 ++ blk0Row 2 ++ blk0Row 3 ++ #[
+    s_movi 11 (BitVec.ofNat 32 baseV0),
+    t_clear 0,
+    dma_push 0 (s 10) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 11) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2)
+  ] ++ saveO0Row 0 ++ saveO0Row 1 ++ saveO0Row 2 ++ saveO0Row 3 ++ #[
+    -- Block 1: S1 = Q * K1^T -> online rescale (m_new, alpha, l_new, P̃1) -> O1 = P̃1 * V1 -> merge
+    s_movi 9  (BitVec.ofNat 32 baseK1T),
+    t_clear 0,
+    dma_push 0 (s 8) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 9) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2)
+  ] ++ blk1Row 0 ++ blk1Row 1 ++ blk1Row 2 ++ blk1Row 3 ++ #[
+    s_movi 11 (BitVec.ofNat 32 baseV1),
+    s_movi 12 (BitVec.ofNat 32 baseOut),
+    t_clear 0,
+    dma_push 0 (s 10) (k 16) 4 (bar := 0#2),
+    dma_push 1 (s 11) (k 16) 4 (bar := 0#2),
+    w_mma_bf16_f32 0 0 1 (waitMask := 0#4) (bar := 1#2)
+  ] ++ finalMergeRow 0 ++ finalMergeRow 1 ++ finalMergeRow 2 ++ finalMergeRow 3 ++ #[
+    s_end
+  ]
+
 /-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head)**: -/
 def meshNoCCore3BF16 (baseA baseB baseC : Nat) : Array InstrWord :=
   bf16Gemm4x4Kernel baseA baseB baseC

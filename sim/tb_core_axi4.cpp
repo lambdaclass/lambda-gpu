@@ -11,6 +11,7 @@
 struct AxiReadResp {
   int ready_cycle;
   uint8_t id;
+  uint8_t last;
   uint32_t d[4];
 };
 
@@ -82,7 +83,7 @@ static bool run_axi4_test(const V2KernelTest& t, int dram_latency, bool stress_b
       dut.m_axi_rvalid = 1;
       dut.m_axi_rid    = r.id;
       dut.m_axi_rresp  = 0;
-      dut.m_axi_rlast  = 1;
+      dut.m_axi_rlast  = r.last;
       for (int k = 0; k < 4; ++k) dut.m_axi_rdata[k] = r.d[k];
     } else {
       dut.m_axi_rvalid = 0;
@@ -102,17 +103,22 @@ static bool run_axi4_test(const V2KernelTest& t, int dram_latency, bool stress_b
 
     dut.eval();
 
-    // Sample AR handshake
+    // Sample AR handshake (honors standard ARM AXI4 ARLEN INCR bursts: 1 beat or 4-beat 64B tile!)
     if (dut.m_axi_arvalid && dut.m_axi_arready) {
       ar_beats++;
       uint32_t waddr = dut.m_axi_araddr >> 2;
-      AxiReadResp resp;
-      resp.ready_cycle = cyc + dram_latency;
-      resp.id = dut.m_axi_arid;
-      for (int k = 0; k < 4; ++k) {
-        resp.d[k] = (waddr + k < gmem.size()) ? gmem[waddr + k] : 0;
+      int nbeats = static_cast<int>(dut.m_axi_arlen) + 1;
+      for (int b = 0; b < nbeats; ++b) {
+        AxiReadResp resp;
+        resp.ready_cycle = cyc + dram_latency + b;
+        resp.id = dut.m_axi_arid;
+        resp.last = (b == nbeats - 1) ? 1 : 0;
+        for (int k = 0; k < 4; ++k) {
+          uint32_t idx = waddr + b * 4 + k;
+          resp.d[k] = (idx < gmem.size()) ? gmem[idx] : 0;
+        }
+        r_pipe.push_back(resp);
       }
-      r_pipe.push_back(resp);
     }
 
     // Sample AW handshake (decoupled from W!)

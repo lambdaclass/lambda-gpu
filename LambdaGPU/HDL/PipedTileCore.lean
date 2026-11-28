@@ -2,6 +2,7 @@ import LambdaHDL
 import LambdaGPU.Spec.ISA
 import LambdaGPU.HDL.ALU
 import LambdaGPU.HDL.BF16
+import LambdaGPU.HDL.ScoreboardBMC
 
 /-!
 # 4-Stage Pipelined Tile-Dataflow + SIMT GPU Core (`LambdaGPU.HDL.PipedTileCore`)
@@ -250,15 +251,7 @@ private def declRegsC : ModuleM Unit := do
   let _ ← reg (ty := .bv 2) "dma_beat" 0#2
   let _ ← reg (ty := .bv 2) "dma_bar" 0#2
   let _ ← regVec "tq0_mem" 32 (.bv 32)
-  let _ ← reg (ty := .bit) "tq0_head" false
-  let _ ← reg (ty := .bit) "tq0_tail" false
-  let _ ← reg (ty := .bv 2) "tq0_alloc" 0#2
-  let _ ← reg (ty := .bv 2) "tq0_ready" 0#2
   let _ ← regVec "tq1_mem" 32 (.bv 32)
-  let _ ← reg (ty := .bit) "tq1_head" false
-  let _ ← reg (ty := .bit) "tq1_tail" false
-  let _ ← reg (ty := .bv 2) "tq1_alloc" 0#2
-  let _ ← reg (ty := .bv 2) "tq1_ready" 0#2
   let _ ← regVec "tmem0" 16 (.bv 32)
   let _ ← reg (ty := .bit) "mma_busy" false
   let _ ← reg (ty := .bv 2) "mma_mode" 0#2  -- 0=INT32, 1=BF16, 2=BF16->FP32
@@ -373,10 +366,11 @@ private def declStage01 : ModuleM Unit := do
                     (s2rV &&& ((s2rO === .litBV Op.LDG) ||| (s2rO === .litBV Op.STG))) |||
                     (s25V &&& ((s25O === .litBV Op.LDG) ||| (s25O === .litBV Op.STG)))
 
-  let q0Full  ← wire "q0_full"  (bvRef 2 "tq0_alloc" === .litBV 2#2)
-  let q1Full  ← wire "q1_full"  (bvRef 2 "tq1_alloc" === .litBV 2#2)
-  let q0Empty ← wire "q0_empty" (bvRef 2 "tq0_ready" === .litBV 0#2)
-  let q1Empty ← wire "q1_empty" (bvRef 2 "tq1_ready" === .litBV 0#2)
+  -- Queue full/empty flags driven directly by Z3-verified `u_sb : TileScoreboardCtrl` submodule!
+  let q0Full  ← wire "q0_full"  (bitRef "u_sb_q0_full_out")
+  let q1Full  ← wire "q1_full"  (bitRef "u_sb_q1_full_out")
+  let q0Empty ← wire "q0_empty" (bitRef "u_sb_q0_empty_out")
+  let q1Empty ← wire "q1_empty" (bitRef "u_sb_q1_empty_out")
 
   let dIsDma  := dOp === .litBV Op.DMA_PUSH
   let dIsMma  := isMmaOp dOp
@@ -655,11 +649,13 @@ private def declEngines : ModuleM Unit := do
   let lsuCurW0   ← wire "lsu_cur_w0" (.mux lsuScat (mux4BV lsuBeat (bvRef 32 "lsu_w0") (bvRef 32 "lsu_w1") (bvRef 32 "lsu_w2") (bvRef 32 "lsu_w3")) (bvRef 32 "lsu_w0"))
 
   let dmaReqV ← wire "dma_req_v" (bitRef "dma_busy")
+  let dmaIsBurst ← wire "dma_is_burst" (bvRef 16 "dma_stride" === .litBV 4#16)
   let lsuReqV ← wire "lsu_req_v" (bitRef "lsu_busy" &&& (.mux lsuScat lsuBeatAct (.litBit true)))
-  let _ ← wire "ext_req_v_w"  (dmaReqV ||| lsuReqV)
-  let _ ← wire "dma_grant"    (dmaReqV &&& bitRef "ext_req_ready")
-  let _ ← wire "lsu_grant"    (~~~dmaReqV &&& lsuReqV &&& bitRef "ext_req_ready")
-  let _ ← wire "lsu_skip_b"   (bitRef "lsu_busy" &&& lsuScat &&& ~~~lsuBeatAct)
+  let _ ← wire "ext_req_v_w"     (dmaReqV ||| lsuReqV)
+  let _ ← wire "ext_req_burst_w" (dmaReqV &&& dmaIsBurst)
+  let _ ← wire "dma_grant"       (dmaReqV &&& bitRef "ext_req_ready")
+  let _ ← wire "lsu_grant"       (~~~dmaReqV &&& lsuReqV &&& bitRef "ext_req_ready")
+  let _ ← wire "lsu_skip_b"      (bitRef "lsu_busy" &&& lsuScat &&& ~~~lsuBeatAct)
 
   let dmaCurAddr ← wire "dma_cur_addr" (bvRef 16 "dma_base" + HExpr.bvZext (bvRef 2 "dma_beat") 16 * bvRef 16 "dma_stride")
   let dmaTag ← wire "dma_tag"
@@ -992,13 +988,13 @@ private def declRulesEngines : ModuleM Unit := do
   whenRule "rule_dma_launch" launchDma do
     assign (⟨"dma_busy"⟩ : RegRef .bit) (.litBit true)
     assign (⟨"dma_q"⟩ : RegRef .bit) launchDmaQ
-    assign (⟨"dma_slot"⟩ : RegRef .bit) (.mux launchDmaQ (bitRef "tq1_tail") (bitRef "tq0_tail"))
+    assign (⟨"dma_slot"⟩ : RegRef .bit) (.mux launchDmaQ (bitRef "u_sb_q1_tail_out") (bitRef "u_sb_q0_tail_out"))
     assign (⟨"dma_base"⟩ : RegRef (.bv 16)) (HExpr.bvSlice (bvRef 32 "s25_sc_a") 0 16)
     assign (⟨"dma_stride"⟩ : RegRef (.bv 16)) (.mux (s25Imm === .litBV 0#16) (.litBV 4#16) s25Imm)
     assign (⟨"dma_beat"⟩ : RegRef (.bv 2)) (.litBV 0#2)
     assign (⟨"dma_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "s25_depbar")
   whenRule "rule_dma_step" (bitRef "dma_grant") do
-    assign (⟨"dma_busy"⟩ : RegRef .bit) (~~~(bvRef 2 "dma_beat" === .litBV 3#2))
+    assign (⟨"dma_busy"⟩ : RegRef .bit) (.mux (bitRef "dma_is_burst") (.litBit false) (~~~(bvRef 2 "dma_beat" === .litBV 3#2)))
     assign (⟨"dma_beat"⟩ : RegRef (.bv 2)) (bvRef 2 "dma_beat" + .litBV 1#2)
 
   let q0Mem : VecRegRef 32 (.bv 32) := ⟨"tq0_mem"⟩
@@ -1023,8 +1019,8 @@ private def declRulesEngines : ModuleM Unit := do
   let nocRxV := bitRef "noc_rx_valid"
   let nocRxQ := bitRef "noc_rx_q"
   let nocRxLast ← wire "noc_rx_last" (nocRxV &&& (bvRef 2 "noc_rx_row" === .litBV 3#2))
-  let nocQ0Base : HExpr (.bv 5) := HExpr.bvCat (bitToBV1 (bitRef "tq0_tail")) (HExpr.bvCat (bvRef 2 "noc_rx_row") (.litBV 0#2))
-  let nocQ1Base : HExpr (.bv 5) := HExpr.bvCat (bitToBV1 (bitRef "tq1_tail")) (HExpr.bvCat (bvRef 2 "noc_rx_row") (.litBV 0#2))
+  let nocQ0Base : HExpr (.bv 5) := HExpr.bvCat (bitToBV1 (bitRef "u_sb_q0_tail_out")) (HExpr.bvCat (bvRef 2 "noc_rx_row") (.litBV 0#2))
+  let nocQ1Base : HExpr (.bv 5) := HExpr.bvCat (bitToBV1 (bitRef "u_sb_q1_tail_out")) (HExpr.bvCat (bvRef 2 "noc_rx_row") (.litBV 0#2))
   whenRule "rule_noc_rx_q0" (nocRxV &&& ~~~nocRxQ) do
     assignElem (by omega) q0Mem nocQ0Base (bvRef 32 "noc_rx_d0")
     assignElem (by omega) q0Mem (nocQ0Base + .litBV 1#5) (bvRef 32 "noc_rx_d1")
@@ -1050,8 +1046,8 @@ private def declRulesEngines : ModuleM Unit := do
       (.mux (s25O === .litBV Op.W_MMA_BF16_F32) (.litBV 2#2)
         (.mux (s25O === .litBV Op.W_MMA_BF16) (.litBV 1#2) (.litBV 0#2)))
     assign (⟨"mma_step"⟩ : RegRef (.bv 4)) (.litBV 0#4)
-    assign (⟨"mma_slot_a"⟩ : RegRef .bit) (bitRef "tq0_head")
-    assign (⟨"mma_slot_b"⟩ : RegRef .bit) (bitRef "tq1_head")
+    assign (⟨"mma_slot_a"⟩ : RegRef .bit) (bitRef "u_sb_q0_head_out")
+    assign (⟨"mma_slot_b"⟩ : RegRef .bit) (bitRef "u_sb_q1_head_out")
     assign (⟨"mma_bar"⟩ : RegRef (.bv 2)) (bvRef 2 "s25_depbar")
   whenRule "rule_mma_m0_ctrl" (bitRef "mma_busy") do
     assign (⟨"mma_step"⟩ : RegRef (.bv 4)) (mmaStepR + .litBV 1#4)
@@ -1101,21 +1097,18 @@ private def declRulesEngines : ModuleM Unit := do
   whenRule "rule_mma_perf" mmaDone do
     assign (⟨"perf_mma_ops"⟩ : RegRef (.bv 32)) (bvRef 32 "perf_mma_ops" + .litBV 64#32)
 
-  let q0AllocInc := (launchDma &&& ~~~launchDmaQ) ||| (nocRxLast &&& ~~~nocRxQ)
-  let q0ReadyInc := (dmaRespLast &&& ~~~dmaRespQ1) ||| (nocRxLast &&& ~~~nocRxQ)
-  whenRule "rule_q0_ctrl" (q0AllocInc ||| q0ReadyInc ||| mmaDone) do
-    assign (⟨"tq0_alloc"⟩ : RegRef (.bv 2)) (bvRef 2 "tq0_alloc" + (.mux q0AllocInc (.litBV 1#2) (.litBV 0#2)) - (.mux mmaDone (.litBV 1#2) (.litBV 0#2)))
-    assign (⟨"tq0_ready"⟩ : RegRef (.bv 2)) (bvRef 2 "tq0_ready" + (.mux q0ReadyInc (.litBV 1#2) (.litBV 0#2)) - (.mux mmaDone (.litBV 1#2) (.litBV 0#2)))
-    assign (⟨"tq0_tail"⟩ : RegRef .bit) (.mux q0AllocInc (~~~(bitRef "tq0_tail")) (bitRef "tq0_tail"))
-    assign (⟨"tq0_head"⟩ : RegRef .bit) (.mux mmaDone (~~~(bitRef "tq0_head")) (bitRef "tq0_head"))
-
-  let q1AllocInc := (launchDma &&& launchDmaQ) ||| (nocRxLast &&& nocRxQ)
-  let q1ReadyInc := (dmaRespLast &&& dmaRespQ1) ||| (nocRxLast &&& nocRxQ)
-  whenRule "rule_q1_ctrl" (q1AllocInc ||| q1ReadyInc ||| mmaDone) do
-    assign (⟨"tq1_alloc"⟩ : RegRef (.bv 2)) (bvRef 2 "tq1_alloc" + (.mux q1AllocInc (.litBV 1#2) (.litBV 0#2)) - (.mux mmaDone (.litBV 1#2) (.litBV 0#2)))
-    assign (⟨"tq1_ready"⟩ : RegRef (.bv 2)) (bvRef 2 "tq1_ready" + (.mux q1ReadyInc (.litBV 1#2) (.litBV 0#2)) - (.mux mmaDone (.litBV 1#2) (.litBV 0#2)))
-    assign (⟨"tq1_tail"⟩ : RegRef .bit) (.mux q1AllocInc (~~~(bitRef "tq1_tail")) (bitRef "tq1_tail"))
-    assign (⟨"tq1_head"⟩ : RegRef .bit) (.mux mmaDone (~~~(bitRef "tq1_head")) (bitRef "tq1_head"))
+  -- Instantiate the EXACT Z3-Verified & Yosys-LEC-Proved `TileScoreboardCtrl` directly inside `PipedTileCore`!
+  -- Zero model-extraction gap: all 7 1-inductive `HAssert`s proved UNSAT for all t in [0, infinity) run live in hardware!
+  let _ ← submod "u_sb" tileScoreboardCtrl [
+    { portName := "dma_launch_req", ty := .bit, expr := launchDma },
+    { portName := "dma_launch_q",   ty := .bit, expr := launchDmaQ },
+    { portName := "dma_resp_req",   ty := .bit, expr := dmaRespLast },
+    { portName := "dma_resp_q",     ty := .bit, expr := dmaRespQ1 },
+    { portName := "noc_rx_req",     ty := .bit, expr := nocRxLast },
+    { portName := "noc_rx_q",       ty := .bit, expr := nocRxQ },
+    { portName := "mma_launch_req", ty := .bit, expr := launchMma },
+    { portName := "mma_done_req",   ty := .bit, expr := mmaDone }
+  ]
 
   -- Direct Core-to-Core TILE_SEND NoC TX Engine
   let nocTxFire := bitRef "noc_tx_busy" &&& bitRef "noc_tx_ready"
@@ -1146,15 +1139,6 @@ private def declRulesEngines : ModuleM Unit := do
       assignElem (by omega) barVec bLit (barVec.get b + dP - dM)
 
 private def declAssertsAndOutputs : ModuleM Unit := do
-  assertProp "q0_ready_le_alloc" (HExpr.bvUle (bvRef 2 "tq0_ready") (bvRef 2 "tq0_alloc"))
-    "TQUEUE Q0 ready count exceeded allocated count"
-  assertProp "q1_ready_le_alloc" (HExpr.bvUle (bvRef 2 "tq1_ready") (bvRef 2 "tq1_alloc"))
-    "TQUEUE Q1 ready count exceeded allocated count"
-  assertProp "q0_alloc_le_2" (HExpr.bvUle (bvRef 2 "tq0_alloc") (.litBV 2#2))
-    "TQUEUE Q0 overflow"
-  assertProp "q1_alloc_le_2" (HExpr.bvUle (bvRef 2 "tq1_alloc") (.litBV 2#2))
-    "TQUEUE Q1 overflow"
-
   output "done"             (bitRef "running" &&& bitRef "all_halted" &&& ~~~(bitRef "lsu_busy") &&& ~~~(bitRef "dma_busy") &&& ~~~(bitRef "mma_busy") &&& ~~~(bitRef "mma_p_valid") &&& ~~~(bitRef "mma_p2_valid") &&& ~~~(bitRef "noc_tx_busy") &&& (bvRef 4 "ldg_pend_mask" === .litBV 0#4))
   output "perf_cycles_out"  (bvRef 32 "perf_cycles")
   output "perf_retired_out" (bvRef 32 "perf_retired")
@@ -1165,6 +1149,7 @@ private def declAssertsAndOutputs : ModuleM Unit := do
 
   output "ext_req_valid"    (bitRef "ext_req_v_w")
   output "ext_req_we"       (bitRef "ext_req_we_w")
+  output "ext_req_burst"    (bitRef "ext_req_burst_w")
   output "ext_req_addr"     (bvRef 16 "ext_req_addr_w")
   output "ext_req_tag"      (bvRef 8 "ext_req_tag_w")
   output "ext_req_wmask"    (bvRef 4 "ext_req_wmask_w")
@@ -1202,6 +1187,6 @@ def pipedTileCore (modName : String := "PipedTileCore") : HModule :=
     declAssertsAndOutputs
 
 def pipedTileCoreDesign : HDesign :=
-  { top := "PipedTileCore", modules := [pipedTileCore "PipedTileCore"] }
+  { top := "PipedTileCore", modules := [tileScoreboardCtrl, pipedTileCore "PipedTileCore"] }
 
 end LambdaGPU.HDL

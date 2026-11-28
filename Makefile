@@ -18,7 +18,7 @@ firtool: gen
 	  firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/$$m.fir -o gen/$${m}_firtool.sv; \
 	done
 	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2SoC_firtool.sv ==="
-	@grep -nE "^module |PipedTileCore u_core|SplitToAXI4Bridge u_axi|AXI4Mux4 u_mux4|AXI4LiteCSR u_csr" gen/LambdaMesh2x2SoC_firtool.sv
+	@grep -nE "^module |TileScoreboardCtrl u_sb|PipedTileCore u_core|SplitToAXI4Bridge u_axi|AXI4Mux4 u_mux4|AXI4LiteCSR u_csr" gen/LambdaMesh2x2SoC_firtool.sv
 
 verilator: firtool
 	verilator --cc --exe --build -j 0 --top-module PipedTileCore --prefix VPipedTileCore --Mdir sim/obj_v2_core gen/PipedTileCore_firtool.sv sim/tb_piped_core.cpp -Wno-WIDTH -Wno-UNUSED -Wno-UNOPTFLAT -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC
