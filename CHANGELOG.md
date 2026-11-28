@@ -2,6 +2,35 @@
 
 All notable architectural milestones, verification runs, and PPA/timing results in `lambda-gpu` are logged here.
 
+## [2.5.0] — 2026-11-27 (GPU End-to-End Backend LEC, RTL-Level Z3 BMC + Unbounded $k$-Induction, Multi-Head FlashAttention-2 4-Core SoC & GitHub Actions CI)
+
+### Added
+- **Real RTL-Level Z3 BMC (16 Cycles) + Unbounded $k$-Induction (`make bmc`)** ([ScoreboardBMC.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/HDL/ScoreboardBMC.lean), [Makefile](file:///home/unbalancedparen/projects/lambda-gpu/Makefile)):
+  - Extracted `TileScoreboardCtrl` matching `PipedTileCore`'s exact `TQUEUE` (`Q0/Q1`, depth 2, `alloc`/`ready`/`head`/`tail` + DMA inflight counters) and `W_MMA` occupancy controller with **7 formal 1-inductive `HAssert` invariants** (`q0_ready_le_alloc`, `q1_ready_le_alloc`, `q0_alloc_le_2`, `q1_alloc_le_2`, `q0_inflight_exact`, `q1_inflight_exact`, `mma_busy_has_tiles`).
+  - Proved **UNSAT** by BOTH **16-cycle Z3 BMC** (`TileScoreboardCtrl_bmc.smt2`) AND **Unbounded $k$-Induction ($t \in [0, \infty)$)** (`TileScoreboardCtrl_kind.smt2`), PLUS non-vacuity overflow mutant (`Mutant_TileScoreboardCtrl_bug_bmc.smt2`) caught as **`sat`**!
+- **GPU End-to-End Backend LEC (`make lec`)** ([Makefile](file:///home/unbalancedparen/projects/lambda-gpu/Makefile), [GenMain.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/GenMain.lean)):
+  - Enabled `--lowering-options=disallowLocalVariables,disallowPackedArrays` in CIRCT `firtool` so Yosys cleanly parses all generated CIRCT SystemVerilog (including `PipedTileCore_firtool.sv`!).
+  - Proved **`Direct SV ≡ CIRCT firtool SV`** via Yosys 8-cycle pure-I/O miter SAT across **4/4 GPU controller & SoC interconnect modules** (`TileScoreboardCtrl`, `SplitToAXI4Bridge`, `AXI4Mux4`, `AXI4LiteCSR`) + **1/1 non-vacuity mutant (`TileScoreboardCtrl_mutant.sv`) REJECTED**!
+- **Upgraded 4-Core `LambdaMesh2x2` & `LambdaMesh2x2SoC` Heterogeneous Multi-Head Workload** ([V2Kernels.lean](file:///home/unbalancedparen/projects/lambda-gpu/LambdaGPU/Kernels/V2Kernels.lean), [tb_mesh_soc.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_mesh_soc.cpp), [tb_mesh_noc.cpp](file:///home/unbalancedparen/projects/lambda-gpu/sim/tb_mesh_noc.cpp)):
+  - Upgraded Core 3 to execute **live Mixed-Precision Online-Softmax FlashAttention-2 (`meshNoCCore3FlashAttn`: `W_MMA_BF16_F32` + warp-parallel Softmax `EXP2`/`RCP`/`MUL` → FP32)** concurrently alongside Cores 0–2's zero-DRAM-spill 3-stage Tile-NoC Attention pipeline (`Y = ((Q×Kᵀ)×V)×W_O`) over the single shared 128-bit ARM AXI4 DRAM bus!
+- **GitHub Actions CI Workflow** ([ci.yml](file:///home/unbalancedparen/projects/lambda-gpu/.github/workflows/ci.yml)):
+  - Automated Nix CI running `make all verilator-direct yosys` (all Lean proofs, 8 Z3 CEC + 2 Z3 RTL BMC/k-Ind + 2 mutants, 4 Yosys LEC + mutant, CIRCT `firtool` + `arcilator`, 76/76 Verilator core + Mesh + AXI4 + 4-core SoC, axiom audit, bug-injection, and Yosys PPA) on every push/PR to `main`.
+
+### Verified (100% Bit-for-Bit Pass)
+- **Full 4-Core GPU SoC (`LambdaMesh2x2SoC_firtool.sv`)**:
+  - **1c DRAM**: `628` wall cyc | CSR(`cyc=120, ret=110, mma=320`) | `AXI4 AR=32, AW=12, W=12, B=12` | **`CoreWr=[0,0,4,8]` (0 DRAM spill for `S` & `O`!)** | **0/55 `HAssert` violations** | **PASS**
+  - **50c DRAM**: `727` wall cyc | CSR(`cyc=170, ret=110, mma=320`) | `AXI4 AR=32, AW=12, W=12, B=12` | **`CoreWr=[0,0,4,8]` (0 DRAM spill!)** | **0/55 `HAssert` violations** | **PASS**
+- **Hierarchical 2×2 Mesh (`LambdaMesh2x2_firtool.sv`)**: PASS at 1c (`535` wall cyc) & 50c (`631` wall cyc), **`320` aggregate MMA MACs**, `2` direct Tile NoC hops, `0` DRAM spill bytes!
+- **Single-Core `PipedTileCore` (`firtool` SV + Direct SV)**: **76/76 PASS**, **10/10 AXI4 Core PASS**.
+- **Complete Formal Verification Stack**:
+  - **52 zero-`sorry` Lean 4 theorems** (`Audit.lean`) + **5/5 bug-injection rejections**
+  - **10/10 positive Z3 proofs `unsat`** (8 CEC + 16-cyc RTL BMC + Unbounded $k$-Induction) + **2/2 mutants `sat`**
+  - **4/4 Yosys pure-I/O miter Backend LEC PASS** + **1/1 LEC mutant rejected**
+  - **CIRCT `arcilator` LLVM IR**: `PipedTileCore` (`8,612` lines) + `LambdaMesh2x2SoC` (`26,123` lines)
+  - **Real Post-Route Lattice ECP5-85F-8 Timing (`nextpnr-ecp5`)**: **`54.15 MHz`** (`6.78 ns` logic + `11.69 ns` routing, `48/156 MULT18X18D`, `20/208 DP16KD`).
+
+---
+
 ## [2.4.0] — 2026-11-27 (True Mixed-Precision Online-Softmax FlashAttention-2, Zero-DSP `EXP2`/`RCP`, Shared-DSP `V_BF16_MUL`, 54.15 MHz Post-Route ECP5 & 52 Zero-`sorry` Proofs)
 
 ### Added

@@ -238,8 +238,14 @@ def flashSoftmaxAttn4x4Kernel (baseQ baseKT baseV baseTmpP baseOut : Nat) : Arra
     s_end
   ]
 
-/-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head running concurrently alongside Cores 0-2!)**: -/
+/-- **2×2 Mesh Core 3 (Parallel BF16 GEMM Head)**: -/
 def meshNoCCore3BF16 (baseA baseB baseC : Nat) : Array InstrWord :=
   bf16Gemm4x4Kernel baseA baseB baseC
+
+/-- **2×2 Mesh Core 3 (Concurrent Mixed-Precision Online-Softmax FlashAttention-2 Head)**:
+    Runs full `W_MMA_BF16_F32` + warp-parallel Softmax (`V_BF16_EXP2`/`V_BF16_RCP`/`V_BF16_MUL`)
+    concurrently alongside Cores 0–2's zero-DRAM-spill Tile-NoC Attention pipeline! -/
+def meshNoCCore3FlashAttn (baseQ baseKT baseV baseTmpP baseOut : Nat) : Array InstrWord :=
+  flashSoftmaxAttn4x4Kernel baseQ baseKT baseV baseTmpP baseOut
 
 end LambdaGPU.Kernels

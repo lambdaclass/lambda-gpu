@@ -202,10 +202,10 @@ static bool run_soc(int dram_latency) {
       ok = false;
     }
   }
-  // Check Core 3 concurrent BF16 GEMM at GMEM[112..127]
+  // Check Core 3 concurrent Mixed-Precision Online-Softmax FlashAttention-2 FP32 output at GMEM[128..143]
   for (int i = 0; i < 16; ++i) {
-    if (env.gmem[112 + i] != kMesh_exp_BF16[i]) {
-      std::printf("  [MISMATCH BF16] idx=%d got=0x%08x exp=0x%08x\n", i, env.gmem[112 + i], kMesh_exp_BF16[i]);
+    if (env.gmem[128 + i] != kMesh_exp_FlashAttn[i]) {
+      std::printf("  [MISMATCH FlashAttn] idx=%d got=0x%08x exp=0x%08x\n", i, env.gmem[128 + i], kMesh_exp_FlashAttn[i]);
       ok = false;
     }
   }
@@ -225,8 +225,8 @@ static bool run_soc(int dram_latency) {
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   std::printf("==============================================================================================\n");
-  std::printf("  λ-GPU v2.2 Full SoC Verification (`LambdaMesh2x2SoC`)\n");
-  std::printf("  4x PipedTileCore + 4x SplitToAXI4Bridge + AXI4Mux4 (4->1) + AXI4LiteCSR + 55 Live HAsserts!\n");
+  std::printf("  λ-GPU v2.5 Full SoC Verification (`LambdaMesh2x2SoC`)\n");
+  std::printf("  Cores 0-2 Zero-Spill Tile-NoC Attention + Core 3 Live Softmax FlashAttention-2 + 55 HAsserts!\n");
   std::printf("==============================================================================================\n");
   bool ok = true;
   ok &= run_soc(1);

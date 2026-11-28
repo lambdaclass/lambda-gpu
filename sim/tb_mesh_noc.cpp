@@ -132,23 +132,23 @@ static int run_mesh(int dram_latency) {
     }
   }
   for (int i = 0; i < 16; ++i) {
-    if (gmem[112 + i] != kMesh_exp_BF16[i]) {
-      std::printf("[FAIL] Mesh Core 3 BF16[%d] = 0x%08x, expected 0x%08x\n", i, gmem[112 + i], kMesh_exp_BF16[i]);
+    if (gmem[128 + i] != kMesh_exp_FlashAttn[i]) {
+      std::printf("[FAIL] Mesh Core 3 FlashAttn[%d] = 0x%08x, expected 0x%08x\n", i, gmem[128 + i], kMesh_exp_FlashAttn[i]);
       ok = false;
       break;
     }
   }
 
   std::printf("\n==========================================================================================\n");
-  std::printf("  λ-GPU v2 Hierarchical 2x2 Mesh + Direct Core-to-Core Tile NoC | DRAM_LATENCY = %2d cycles\n", dram_latency);
+  std::printf("  λ-GPU v2.5 Hierarchical 2x2 Mesh + Direct Core-to-Core Tile NoC | DRAM_LATENCY = %2d cycles\n", dram_latency);
   std::printf("==========================================================================================\n");
   std::printf("  Wall Cycles          : %d (C0=%u, C1=%u, C2=%u, C3=%u)\n",
               cyc, dut.c0_cycles, dut.c1_cycles, dut.c2_cycles, dut.c3_cycles);
-  std::printf("  Aggregate MMA MACs   : %u MACs (3x INT32 Attention Stages + 1x BF16 GEMM Head)\n", dut.total_mma_ops);
+  std::printf("  Aggregate MMA MACs   : %u MACs (3x INT32 Attention Stages + Core 3 Softmax FlashAttention-2)\n", dut.total_mma_ops);
   std::printf("  Direct Tile NoC Hops : %u tiles (Core0->Core1 S, Core1->Core2 O)\n", dut.total_noc_tiles);
   std::printf("  DRAM Spill Bytes     : Core0 Wr=%u, Core1 Wr=%u  ==> 0 BYTES SPILLED FOR S AND O!\n",
               dram_writes[0] * 16, dram_writes[1] * 16);
-  std::printf("  Status               : %s (Y=((Q*KT)*V)*WO & Core3 BF16 GEMM bit-exact!)\n", ok ? "PASS" : "FAIL");
+  std::printf("  Status               : %s (Y=((Q*KT)*V)*WO & Core3 Softmax FlashAttention-2 bit-exact!)\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }
 

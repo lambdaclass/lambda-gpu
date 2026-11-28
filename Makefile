@@ -1,6 +1,6 @@
-.PHONY: all proofs gen firtool verilator verilator-direct cec arcilator audit bug-inject yosys pnr clean
+.PHONY: all proofs gen firtool verilator verilator-direct cec bmc lec arcilator audit bug-inject yosys pnr clean
 
-all: proofs gen firtool verilator cec arcilator audit bug-inject
+all: proofs gen firtool verilator cec bmc lec arcilator audit bug-inject
 
 proofs:
 	lake build LambdaGPU
@@ -10,10 +10,13 @@ gen:
 	lake exe lambda-gpu-gen
 
 firtool: gen
-	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaGPUCoreAXI4.fir -o gen/LambdaGPUCoreAXI4_firtool.sv
-	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables --verification-flavor=if-else-fatal gen/LambdaMesh2x2SoC.fir -o gen/LambdaMesh2x2SoC_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/PipedTileCore.fir -o gen/PipedTileCore_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/LambdaMesh2x2.fir -o gen/LambdaMesh2x2_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/LambdaGPUCoreAXI4.fir -o gen/LambdaGPUCoreAXI4_firtool.sv
+	firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/LambdaMesh2x2SoC.fir -o gen/LambdaMesh2x2SoC_firtool.sv
+	@set -e; for m in TileScoreboardCtrl SplitToAXI4Bridge AXI4Mux4 AXI4LiteCSR; do \
+	  firtool --format=fir --disable-all-randomization --strip-debug-info --lowering-options=disallowLocalVariables,disallowPackedArrays --verification-flavor=if-else-fatal gen/$$m.fir -o gen/$${m}_firtool.sv; \
+	done
 	@echo "=== Checking true hierarchy in gen/LambdaMesh2x2SoC_firtool.sv ==="
 	@grep -nE "^module |PipedTileCore u_core|SplitToAXI4Bridge u_axi|AXI4Mux4 u_mux4|AXI4LiteCSR u_csr" gen/LambdaMesh2x2SoC_firtool.sv
 
@@ -38,6 +41,32 @@ cec: gen
 	  echo "  [NEG] z3 gen/Mutant_CEC_BF16Mul_bug.smt2 -> $$res (mutant bug caught!)"; \
 	  if [ "$$res" != "sat" ]; then echo "[FAIL] Mutant returned $$res (expected sat)!"; exit 1; fi
 	@echo "=== ALL 8 GPU Z3 CEC PROOFS UNSAT + 1 NON-VACUITY MUTANT CAUGHT AS SAT! ==="
+
+bmc: gen
+	@echo "=== Live RTL-Level Z3 BMC (16 cyc) + Unbounded k-Induction on GPU TileScoreboardCtrl ==="
+	@set -e; for f in TileScoreboardCtrl_bmc TileScoreboardCtrl_kind; do \
+	  res=$$(z3 gen/$$f.smt2 | head -n 1); \
+	  echo "  [POS] z3 gen/$$f.smt2 -> $$res"; \
+	  if [ "$$res" != "unsat" ]; then echo "[FAIL] BMC/k-Ind $$f returned $$res (expected unsat)!"; exit 1; fi; \
+	done
+	@res=$$(z3 gen/Mutant_TileScoreboardCtrl_bug_bmc.smt2 | head -n 1); \
+	  echo "  [NEG] z3 gen/Mutant_TileScoreboardCtrl_bug_bmc.smt2 -> $$res (overflow mutant caught!)"; \
+	  if [ "$$res" != "sat" ]; then echo "[FAIL] Mutant returned $$res (expected sat)!"; exit 1; fi
+	@echo "=== GPU RTL SCOREBOARD BMC + UNBOUNDED k-INDUCTION UNSAT + MUTANT CAUGHT AS SAT! ==="
+
+lec: firtool
+	@echo "=== GPU End-to-End Backend LEC (Yosys Pure I/O Miter SAT: Direct SV === CIRCT firtool SV!) ==="
+	@set -e; for m in TileScoreboardCtrl SplitToAXI4Bridge AXI4Mux4 AXI4LiteCSR; do \
+	  yosys -q -p "read_verilog -sv -DSYNTHESIS gen/$$m.sv; prep -top $$m; memory_map; flatten; rename $$m gold; design -stash gold; read_verilog -sv -DSYNTHESIS gen/$${m}_firtool.sv; prep -top $$m; memory_map; flatten; rename $$m gate; design -copy-from gold -as gold gold; miter -equiv -flatten -make_assert -ignore_gold_x gold gate miter; hierarchy -top miter; sat -verify -prove-asserts -seq 8 -set-init-zero -set-at 1 in_reset 1 -set-at 2 in_reset 0 miter"; \
+	  echo "  [LEC PASS] Direct gen/$$m.sv === CIRCT gen/$${m}_firtool.sv (8-cycle pure I/O miter SAT!)"; \
+	done
+	@echo "=== Non-Vacuity GPU LEC Mutant Test (1-bit inverted output MUST fail sat -verify!) ==="
+	@sed 's/assign q0_full_out = /assign q0_full_out = ~/' gen/TileScoreboardCtrl.sv > gen/TileScoreboardCtrl_mutant.sv
+	@if yosys -q -p "read_verilog -sv -DSYNTHESIS gen/TileScoreboardCtrl_mutant.sv; prep -top TileScoreboardCtrl; memory_map; flatten; rename TileScoreboardCtrl gold; design -stash gold; read_verilog -sv -DSYNTHESIS gen/TileScoreboardCtrl_firtool.sv; prep -top TileScoreboardCtrl; memory_map; flatten; rename TileScoreboardCtrl gate; design -copy-from gold -as gold gold; miter -equiv -flatten -make_assert -ignore_gold_x gold gate miter; hierarchy -top miter; sat -verify -prove-asserts -seq 8 -set-init-zero -set-at 1 in_reset 1 -set-at 2 in_reset 0 miter" 2>/dev/null; then \
+	  echo "[FAIL] Mutant GPU LEC unexpectedly passed!"; exit 1; \
+	else \
+	  echo "  [LEC NEG PASS] Mutant TileScoreboardCtrl_mutant.sv REJECTED by Yosys pure I/O miter SAT!"; \
+	fi
 
 arcilator: gen
 	@echo "=== CIRCT arcilator LLVM IR Compilation (Single Core + Full 4-Core SoC) ==="

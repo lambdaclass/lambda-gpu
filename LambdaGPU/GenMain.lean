@@ -7,6 +7,7 @@ import LambdaGPU.HDL.PipedTileCore
 import LambdaGPU.HDL.Mesh2x2
 import LambdaGPU.HDL.CoreAXI4
 import LambdaGPU.HDL.Mesh2x2SoC
+import LambdaGPU.HDL.ScoreboardBMC
 import LambdaGPU.Kernels.Basic
 import LambdaGPU.Kernels.Phase2
 import LambdaGPU.Kernels.V2Kernels
@@ -172,7 +173,7 @@ private def buildGoldenHeader : String :=
   let t19 := emitKernelStruct "flash_softmax_attn_4x4" 0x1 (flashSoftmaxAttn4x4Kernel 0 16 32 48 64)
     (bf16A ++ bf16B ++ bf16A) 64 16
 
-  -- 2×2 Mesh Direct Hardware Tile-NoC Fused Attention + Concurrent BF16 Head!
+  -- 2×2 Mesh Direct Hardware Tile-NoC Fused Attention + Concurrent Core 3 FlashAttention-2 Head!
   let meshQ  := matA
   let meshKT := matB
   let meshV  := matB
@@ -185,13 +186,16 @@ private def buildGoldenHeader : String :=
   let meshS  := matMul4x4Pure meshQ meshKT
   let meshO  := matMul4x4Pure meshS meshV
   let meshY  := matMul4x4Pure meshO meshWO
-  let meshBF := matMul4x4BF16Pure bf16A bf16B
 
   let mc0 := assemble (meshNoCAttnCore0 0 16)
   let mc1 := assemble (meshNoCAttnCore1 32)
   let mc2 := assemble (meshNoCAttnCore2 48 64)
-  let mc3 := assemble (meshNoCCore3BF16 80 96 112)
+  -- Core 3 runs full mixed-precision Online-Softmax FlashAttention-2 (Q=bf16A@80, KT=bf16B@96, V=bf16A@80, tmpP@112, O_fp32@128)!
+  let mc3 := assemble (meshNoCCore3FlashAttn 80 96 80 112 128)
   let meshInitMem := meshQ ++ meshKT ++ meshV ++ meshWO ++ Array.replicate 16 0#32 ++ bf16A ++ bf16B
+  let cfg1 : GPUConfig := { numWarps := 1, numLanes := 4, gmemWords := 256, smemWords := 256 }
+  let c3Fin := runCore (initCore cfg1 mc3 meshInitMem) 50000
+  let meshFlashOut : List (BitVec 32) := (List.range 16).map fun i => c3Fin.gmem.getD (128 + i) 0#32
 
   let meshBlock := String.intercalate "\n" [
     s!"static const uint64_t kMesh_c0_imem[] = \{{String.intercalate ", " (mc0.toList.map fmtHex64)}};",
@@ -200,7 +204,7 @@ private def buildGoldenHeader : String :=
     s!"static const uint64_t kMesh_c3_imem[] = \{{String.intercalate ", " (mc3.toList.map fmtHex64)}};",
     s!"static const uint32_t kMesh_init_gmem[] = \{{String.intercalate ", " (meshInitMem.toList.map fmtHex32)}};",
     s!"static const uint32_t kMesh_exp_Y[]     = \{{String.intercalate ", " (meshY.toList.map fmtHex32)}};",
-    s!"static const uint32_t kMesh_exp_BF16[]  = \{{String.intercalate ", " (meshBF.toList.map fmtHex32)}};",
+    s!"static const uint32_t kMesh_exp_FlashAttn[] = \{{String.intercalate ", " (meshFlashOut.map fmtHex32)}};",
     ""
   ]
 
@@ -334,7 +338,11 @@ def main : IO Unit := do
   IO.FS.createDirAll outDir
 
   let designs : List HDesign := [
-    pipedTileCoreDesign, lambdaMesh2x2Design, lambdaGPUCoreAXI4Design, lambdaMesh2x2SoCDesign
+    pipedTileCoreDesign, lambdaMesh2x2Design, lambdaGPUCoreAXI4Design, lambdaMesh2x2SoCDesign,
+    tileScoreboardCtrlDesign,
+    { top := "SplitToAXI4Bridge", modules := [LambdaHDL.Protocols.AXI4.splitToAXI4Bridge "SplitToAXI4Bridge"] },
+    { top := "AXI4Mux4", modules := [LambdaHDL.Protocols.AXI4Mux4.axi4Mux4 "AXI4Mux4"] },
+    { top := "AXI4LiteCSR", modules := [LambdaHDL.Protocols.AXI4Lite.gpuAXI4LiteCSR "AXI4LiteCSR"] }
   ]
   for d in designs do
     -- Static well-formedness, type safety, port ABI & combinational acyclicity check!
@@ -382,8 +390,16 @@ def main : IO Unit := do
   IO.FS.writeFile (outDir / "Mutant_CEC_BF16Mul_bug.smt2")
     (LambdaHDL.Backend.SMT2.emitExprEquivCEC "Mutant_BF16Mul_1bit_bug" bfIn bfM (bfM ^^^ .litBV 1#16))
 
+  -- Emit live RTL-level Z3 BMC (16 cycles) + Unbounded k-Induction on extracted GPU TileScoreboardCtrl (+ non-vacuity mutant!)
+  IO.FS.writeFile (outDir / "TileScoreboardCtrl_bmc.smt2")
+    (LambdaHDL.Backend.SMT2.emitBMC tileScoreboardCtrl 16)
+  IO.FS.writeFile (outDir / "TileScoreboardCtrl_kind.smt2")
+    (LambdaHDL.Backend.SMT2.emitKInductionStep tileScoreboardCtrl 2)
+  IO.FS.writeFile (outDir / "Mutant_TileScoreboardCtrl_bug_bmc.smt2")
+    (LambdaHDL.Backend.SMT2.emitBMC tileScoreboardCtrlBuggy 16)
+
   let hdrPath := outDir / "v2_golden_tests.h"
   IO.FS.writeFile hdrPath buildGoldenHeader
-  IO.println s!"[lambda-gpu-gen] Emitted 19 single-core + 2x2 Mesh/SoC golden tests + gpu_soc_csr.h + 9 Z3 CEC files"
+  IO.println s!"[lambda-gpu-gen] Emitted 19 single-core + 2x2 Mesh/SoC golden tests + gpu_soc_csr.h + 9 Z3 CEC + 3 Z3 RTL BMC/k-Ind files"
   IO.println (LambdaHDL.Estimate.reportPPA (pipedTileCore "PipedTileCore") 8)
   IO.println (LambdaHDL.Schedule.reportSchedule (pipedTileCore "PipedTileCore"))

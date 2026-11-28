@@ -8,6 +8,7 @@ import LambdaGPU.HDL.PipedTileCore
 import LambdaGPU.HDL.Mesh2x2
 import LambdaGPU.HDL.CoreAXI4
 import LambdaGPU.HDL.Mesh2x2SoC
+import LambdaGPU.HDL.ScoreboardBMC
 import LambdaGPU.Proofs.CodecProofs
 import LambdaGPU.Proofs.ALUProofs
 import LambdaGPU.Proofs.BF16Proofs

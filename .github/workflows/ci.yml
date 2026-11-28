@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout lambda-gpu
+        uses: actions/checkout@v4
+        with:
+          path: lambda-gpu
+      - name: Checkout sibling lambda-hdl
+        uses: actions/checkout@v4
+        with:
+          repository: unbalancedparentheses/lambda-hdl
+          path: lambda-hdl
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Run full λ-GPU formal proofs, Z3 CEC/BMC/k-Ind, Yosys LEC, arcilator, Verilator & Yosys PPA
+        working-directory: lambda-gpu
+        run: nix develop --command make all verilator-direct yosys
