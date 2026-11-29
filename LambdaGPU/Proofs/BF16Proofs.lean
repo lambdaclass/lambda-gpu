@@ -85,6 +85,7 @@ theorem fp32AddExpr_eval_eq_spec (env : HEnv) (a b : HExpr (.bv 32)) :
     (fp32AddExpr a b).eval env = fp32AddSpec (a.eval env) (b.eval env) := by
   unfold fp32AddExpr fp32AddSpec
   simp only [HExpr.eval, clz24Expr_eval_eq_spec, eval_bNot, eval_bAnd, eval_bOr, eval_bvSub]
+  rfl
 
 /-- **Shared-Multiplier Soundness Theorem**: Completing BF16 multiply from Stage EX0's
     shared 32×32 lane multiplier low-16 product equals `bf16MulSpec` across ALL $2^{32}$ inputs! -/
