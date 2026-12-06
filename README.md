@@ -66,3 +66,7 @@ make arcilator-bench # Run head-to-head 652,600-cycle throughput benchmark: CIRC
 make yosys           # Run Yosys Xilinx 7-series PPA & ABC9 timing comparison (Sparkle v1 vs lambda-hdl v2.7)
 make pnr             # Run real Lattice ECP5-85F Place-and-Route timing via yosys + nextpnr-ecp5 --freq 80
 ```
+
+## License
+
+Original project material is available under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
