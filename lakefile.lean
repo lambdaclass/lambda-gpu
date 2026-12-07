@@ -4,7 +4,8 @@ open Lake DSL
 package «lambda-gpu» where
   version := v!"0.2.0"
 
-require «lambda-hdl» from "../lambda-hdl"
+require «lambda-hdl» from git
+  "https://github.com/lambdaclass/lambda-hdl" @ "f262f06"
 
 @[default_target]
 lean_lib «LambdaGPU» where
