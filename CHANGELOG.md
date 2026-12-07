@@ -5,7 +5,7 @@ All notable architectural milestones, verification runs, and PPA/timing results 
 ## [Unreleased]
 
 ### Changed
-- `lambda-hdl` is now a pinned git dependency (`d746a1a`, v0.18.0) recorded in `lake-manifest.json`, replacing the `../lambda-hdl` sibling path. CI no longer checks out lambda-hdl's moving `main`.
+- `lambda-hdl` is now a pinned git dependency (`lambdaclass/lambda-hdl` @ `f262f06`, v0.18.0) recorded in `lake-manifest.json`, replacing the `../lambda-hdl` sibling path. CI no longer checks out lambda-hdl's moving `main`.
 - Documentation links are repository-relative instead of absolute local `file:///` paths.
 - README documents the trusted base of the `bv_decide` proofs.
 

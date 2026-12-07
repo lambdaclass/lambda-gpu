@@ -5,7 +5,7 @@ package «lambda-gpu» where
   version := v!"0.2.0"
 
 require «lambda-hdl» from git
-  "https://github.com/unbalancedparentheses/lambda-hdl" @ "d746a1a"
+  "https://github.com/lambdaclass/lambda-hdl" @ "f262f06"
 
 @[default_target]
 lean_lib «LambdaGPU» where

@@ -1,6 +1,6 @@
 # `lambda-gpu` (λ-GPU) v2.8
 
-A from-scratch, formally verified 4-core 64-bit tile-dataflow + SIMT compute GPU SoC with its own ISA (`λISA-64`), written in Lean 4 on [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl) v0.18.
+A from-scratch, formally verified 4-core 64-bit tile-dataflow + SIMT compute GPU SoC with its own ISA (`λISA-64`), written in Lean 4 on [`lambda-hdl`](https://github.com/lambdaclass/lambda-hdl) v0.18.
 
 - **Core**: 6-stage `PipedTileCore` with a 4-stage mixed-precision `BF16 × BF16 → FP32` tensor core and a Z3-verified `TileScoreboardCtrl` submodule (`u_sb`).
 - **SoC**: 2×2 mesh of cores over a hardware tile NoC, a 128-bit ARM AXI4 DRAM master with 4-beat (`ARLEN=3`) bursts, and AXI4-Lite host CSRs.
