@@ -92,3 +92,7 @@ Cycle counts are from Verilator (`make verilator`) with 1-cycle / 50-cycle DRAM.
 At 69.88 MHz the critical path is 5.79 ns of logic plus 8.52 ns of routing. The design uses 27% of the ECP5's LUT4s, 8% of its FFs and 48/156 `MULT18X18D`.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
+
+## License
+
+Original project material is available under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
